@@ -4,12 +4,16 @@
   cases.py write FILE        writes the test frames for tests/bpf/runner
   cases.py check RESULTS     checks the runner's output; exits 1 on a failure
 
-Each case is a frame, the device's DNS list (or none) and what the program
-must do: pass it untouched, drop it for a given reason, or rewrite it. A
-rewrite is checked option by option: the first DNS option carries exactly
-the device's list, removed options are gone, every other option is kept in
-order, lengths match, and the checksum is valid (or still invalid when it
-arrived invalid). Verdict and reason numbers come from src/l2dns6rw-bpf.h.
+Each ingress case is a frame, the device's DNS list (or none), its bridge's
+RA flags (or none) and learned RA flags (or none), and what the program must
+do: pass it untouched, drop it for a given reason, or rewrite it. A rewrite
+is checked option by option: the first DNS option carries exactly the
+device's list, removed options are gone (MTU options too, in an RA), every
+other option is kept in order, an RA's M and O flags are the bridge's (or
+the learned ones) with the rest of its header kept, lengths match, and the
+checksum is valid (or still invalid when it arrived invalid). Egress cases
+check what the learner records. Verdict and reason numbers come from
+src/l2dns6rw-bpf.h.
 """
 import ipaddress
 import os
@@ -23,6 +27,7 @@ from frames import checksum, dhcp_options, nd_option, nd_options  # noqa: E402
 
 TCX_PASS = 0
 TCX_DROP = 2
+TCX_NEXT = 0xFFFFFFFF  # -1 as the runner prints it
 
 SRC_MAC = bytes.fromhex("02000000000a")
 CLIENT_MAC = bytes.fromhex("02000000000b")
@@ -98,13 +103,13 @@ def ipv6_frame(src, dst, protocol, l4, extensions=(), payload_len=None, dst_mac=
     return dst_mac + SRC_MAC + b"\x86\xdd" + header + payload
 
 
-def ra(options, lifetime=1800, state="valid"):
-    icmp = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, lifetime, 0, 0) + b"".join(options)
+def ra(options, lifetime=1800, state="valid", flags=0):
+    icmp = struct.pack("!BBHBBHII", 134, 0, 0, 64, flags, lifetime, 0, 0) + b"".join(options)
     return with_checksum(icmp, 2, ROUTER, ALL_NODES, 58, state)
 
 
-def ra_frame(options, lifetime=1800, state="valid", **frame):
-    return ipv6_frame(ROUTER, ALL_NODES, 58, ra(options, lifetime, state), **frame)
+def ra_frame(options, lifetime=1800, state="valid", flags=0, **frame):
+    return ipv6_frame(ROUTER, ALL_NODES, 58, ra(options, lifetime, state, flags), **frame)
 
 
 def rdnss(addresses):
@@ -116,6 +121,11 @@ DNSSL = nd_option(31, b"\0\0" + struct.pack("!I", 600) + DOMAIN)
 PVD = nd_option(21, b"\0" * 14)
 SEND = nd_option(12, b"\0" * 6)
 PREFIX = nd_option(3, bytes([64, 0xC0]) + struct.pack("!III", 86400, 14400, 0) + bytes(16))
+M, O = 0x80, 0x40
+
+
+def mtu(value):
+    return nd_option(5, b"\0\0" + struct.pack("!I", value))
 
 
 def option(code, body):
@@ -138,8 +148,13 @@ DOMAINS = option(24, DOMAIN)
 AUTH = option(11, b"\x03\x01\x00" + b"\0" * 8 + b"\0" * 8)
 
 
-def case(name, frame, expect, dns=ONE, **details):
-    return dict(name=name, frame=frame, expect=expect, dns=dns, **details)
+def case(name, frame, expect, dns=ONE, ra=None, learned=None, program="ingress", **details):
+    return dict(name=name, frame=frame, expect=expect, dns=dns, ra=ra, learned=learned, program=program, **details)
+
+
+def egress(name, frame, learned_after, learned=None):
+    """The learner sees frame on the bridge; learned_after is what it must hold then."""
+    return case(name, frame, "observe", learned=learned, program="egress", learned_after=learned_after)
 
 
 def cases():
@@ -186,6 +201,25 @@ def cases():
         case("ra-too-long", ra_frame([rdnss(["fd99::1"]), long_option]), ("drop", "TOO_LONG")),
         case("ra-growth-over-limit", ra_frame([rdnss(["fd99::1"]), nd_option(14, b"\0" * (2000 - 2))]),
              ("drop", "TOO_LONG"), dns=EIGHT),
+        # MTU: the remote link's never replaces the local one
+        case("ra-mtu-removed", ra_frame([SLLA, rdnss(ONE), mtu(1500), PREFIX], lifetime=0), "rewrite"),
+        case("ra-mtu-duplicates", ra_frame([mtu(1500), rdnss(["fd99::1"]), mtu(1400)]), "rewrite"),
+        case("ra-mtu-bad-length", ra_frame([nd_option(5, b"\0" * 14), rdnss(ONE)], lifetime=0), "rewrite"),
+        # M and O: the bridge's own (none configured: M=0 O=0)
+        case("ra-flags-cleared", ra_frame([rdnss(ONE)], lifetime=0, flags=M | O), "rewrite"),
+        case("ra-flags-server", ra_frame([SLLA, rdnss(["fd99::1"]), PREFIX], lifetime=180, flags=M | O), "rewrite",
+             ra="M0O1"),
+        case("ra-flags-match", ra_frame([rdnss(ONE)], lifetime=0, flags=O), "pass", ra="M0O1"),
+        case("ra-flags-other-bits-kept", ra_frame([rdnss(ONE)], lifetime=0, flags=0xFC), "rewrite", ra="M0O0"),
+        case("ra-flags-set", ra_frame([rdnss(ONE)], lifetime=0, flags=0x18), "rewrite", ra="M1O1"),
+        case("ra-flags-only-send", ra_frame([rdnss(ONE), SEND], lifetime=0, flags=M | O), ("drop", "PROTECTED"),
+             ra="M0O1"),
+        case("ra-flags-bad-checksum", ra_frame([rdnss(ONE)], lifetime=0, flags=M | O, state="invalid"), "rewrite",
+             ra="M0O1", invalid=True),
+        # Relay mode: M and O as this router last sent them on the bridge
+        case("ra-learned", ra_frame([rdnss(ONE)], lifetime=0, flags=O), "rewrite", ra="learn", learned=M | O),
+        case("ra-learned-same", ra_frame([rdnss(ONE)], lifetime=0, flags=M | O), "pass", ra="learn", learned=M | O),
+        case("ra-learned-nothing-yet", ra_frame([rdnss(ONE)], lifetime=0, flags=M), "pass", ra="learn"),
         # Not targets
         case("icmpv6-neighbor-solicitation", ipv6_frame(ROUTER, ALL_NODES, 58, b"\x87\0\0\0" + b"\0" * 20), "pass"),
         case("ipv4", ALL_NODES_MAC + SRC_MAC + b"\x08\x00" + b"\x45" + b"\0" * 39, "pass"),
@@ -198,6 +232,7 @@ def cases():
         case("dhcpv6-duplicate-dns", dhcp_frame([DNS, CLIENTID, option(23, packed(["fd99::2", "fd99::3"]))]), "rewrite"),
         case("dhcpv6-domain-list-only", dhcp_frame([CLIENTID, option(23, packed(ONE)), DOMAINS]), "rewrite"),
         case("dhcpv6-compliant", dhcp_frame([CLIENTID, option(23, packed(ONE))]), "pass"),
+        case("dhcpv6-with-ra-flags", dhcp_frame([CLIENTID, option(23, packed(ONE))]), "pass", ra="M1O1", learned=M),
         case("dhcpv6-no-dns-option", dhcp_frame([CLIENTID]), "pass"),
         case("dhcpv6-auth-needs-rewrite", dhcp_frame([CLIENTID, DNS, AUTH]), ("drop", "PROTECTED")),
         case("dhcpv6-auth-compliant", dhcp_frame([CLIENTID, option(23, packed(ONE)), AUTH]), "pass"),
@@ -210,6 +245,17 @@ def cases():
         case("dhcpv6-udp-length-short", dhcp_frame([DNS], length_delta=-24), ("drop", "MALFORMED_HEADER")),
         case("dhcpv6-trailing-bytes", dhcp_frame([CLIENTID, DNS], trailing=b"\xaa" * 4), "rewrite"),
         case("dhcpv6-no-dns", dhcp_frame([CLIENTID, DNS]), ("drop", "NO_DNS"), dns=None),
+        # The learner on a relaying bridge
+        egress("egress-ra", ra_frame([SLLA, PREFIX], flags=M | O | 0x08), M | O),
+        egress("egress-ra-replaces", ra_frame([SLLA], flags=O), O, learned=M | O),
+        egress("egress-ra-no-flags", ra_frame([SLLA], flags=0x20), 0, learned=O),
+        egress("egress-neighbor-solicitation", ipv6_frame(ROUTER, ALL_NODES, 58, b"\x87\0\0\0" + b"\0" * 20), M,
+               learned=M),
+        egress("egress-ra-extension-header", ra_frame([SLLA], flags=M | O, extensions=[("hop", {})]), None),
+        egress("egress-dhcpv6", dhcp_frame([CLIENTID, DNS]), None),
+        egress("egress-ipv4", ALL_NODES_MAC + SRC_MAC + b"\x08\x00" + b"\x45" + b"\0" * 39, None),
+        # BPF_PROG_TEST_RUN refuses IPv6 frames shorter than the IPv6 header; this RA stops after 2 bytes.
+        egress("egress-short", ipv6_frame(ROUTER, ALL_NODES, 58, b"\x86\x00"), None),
     ]
 
 
@@ -217,7 +263,16 @@ def write(path):
     with open(path, "w") as output:
         for item in cases():
             dns = ",".join(item["dns"]) if item["dns"] else "-"
-            output.write(f"{item['name']} {dns} {item['frame'].hex()}\n")
+            learned = "%02x" % item["learned"] if item["learned"] is not None else "-"
+            output.write(f"{item['program']} {item['name']} {dns} {item['ra'] or '-'} {learned} {item['frame'].hex()}\n")
+
+
+def expected_flags(item, original_flags):
+    """The M and O flags an RA must leave with, under the case's bridge flags."""
+    if item["ra"] == "learn":
+        return item["learned"] if item["learned"] is not None else original_flags & (M | O)
+    flags = item["ra"] or "M0O0"
+    return (M if flags[1] == "1" else 0) | (O if flags[3] == "1" else 0)
 
 
 def split(frame):
@@ -248,11 +303,16 @@ def check_rewrite(item, output, problems):
         problems.append("checksum is %s, expected %s" % ("valid" if valid else "invalid", "invalid" if valid else "valid"))
     if protocol == 58:
         before, after = nd_options(original[16:]), nd_options(l4[16:])
-        removed = {25, 31, 21}
+        removed = {25, 31, 21, 5}
+        flags = original[5] & ~(M | O) | expected_flags(item, original[5])
         if struct.unpack("!H", l4[6:8])[0] != 0:
             problems.append("router lifetime is not 0")
-        if l4[:2] + l4[4:6] + l4[8:16] != original[:2] + original[4:6] + original[8:16]:
+        if l4[5] != flags:
+            problems.append(f"RA flags byte is {l4[5]:02x}, expected {flags:02x}")
+        if l4[:2] + l4[4:5] + l4[8:16] != original[:2] + original[4:5] + original[8:16]:
             problems.append("RA header fields changed")
+        if item.get("event_flags") != (original[5] & (M | O), flags & (M | O)):
+            problems.append(f"event flags {item.get('event_flags')}, expected {(original[5] & (M | O), flags & (M | O))}")
         dns = [body[6:] for kind, body in after if kind == 25]
         # An RDNSS of a bad length is removed, not rewritten.
         had_dns = any(kind == 25 and len(body) > 6 and (len(body) - 6) % 16 == 0 for kind, body in before)
@@ -267,12 +327,16 @@ def check_rewrite(item, output, problems):
         dns = [body for code, body in after if code == 23]
         # A DNS option of a bad length is removed, not rewritten.
         had_dns = any(code == 23 and body and len(body) % 16 == 0 for code, body in before)
+        if item.get("event_flags") != (0, 0):
+            problems.append(f"event flags {item.get('event_flags')} on a DHCPv6 reply")
     if dns != ([expected_dns] if had_dns else []):
         problems.append(f"DNS options are {[d.hex() for d in dns]}, expected {[expected_dns.hex()] if had_dns else []}")
     if [o for o in after if o[0] not in removed] != [o for o in before if o[0] not in removed]:
         problems.append("other options were not kept in order")
     if any(o[0] in (31, 21, 24) for o in after):
         problems.append("a search-list or PvD option remains")
+    if protocol == 58 and any(o[0] == 5 for o in after):
+        problems.append("an MTU option remains")
 
 
 def check(path):
@@ -281,14 +345,24 @@ def check(path):
     seen = set()
     with open(path) as results:
         for line in results:
-            name, retval, output_hex, verdict, reason = line.split()
+            name, retval, output_hex, verdict, reason, flags_before, flags_after, learned = line.split()
             item = expected[name]
             output = bytes.fromhex(output_hex)
             problems = []
             seen.add(name)
+            if flags_before != "-":
+                item["event_flags"] = (int(flags_before, 16), int(flags_after, 16))
             mode = item["expect"] if isinstance(item["expect"], str) else item["expect"][0]
             wanted_reason = None if isinstance(item["expect"], str) else REASON[item["expect"][1]]
-            if mode == "pass":
+            if mode == "observe":
+                wanted = "%02x" % item["learned_after"] if item["learned_after"] is not None else "-"
+                if int(retval) != TCX_NEXT or output != item["frame"]:
+                    problems.append("not passed untouched with TCX_NEXT")
+                if verdict != "-":
+                    problems.append(f"reported verdict {verdict}")
+                if learned != wanted:
+                    problems.append(f"learned {learned}, expected {wanted}")
+            elif mode == "pass":
                 if int(retval) != TCX_PASS or output != item["frame"]:
                     problems.append("not passed untouched")
                 if verdict != "-":

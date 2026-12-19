@@ -122,6 +122,65 @@ static void test_options(void)
     EXPECT(strstr(error, "too many devices") != NULL);
 }
 
+static void test_ra_options(void)
+{
+    struct options_ra ra;
+    struct options options;
+    char error[128];
+
+    EXPECT(options_parse_ra("br-lan=M0O1", &ra, error, sizeof(error)));
+    EXPECT(strcmp(ra.bridge, "br-lan") == 0 && !ra.learn && ra.flags == L2DNS6RW_RA_FLAG_OTHER);
+    EXPECT(options_parse_ra("br-lan=M1O0", &ra, error, sizeof(error)) && ra.flags == L2DNS6RW_RA_FLAG_MANAGED);
+    EXPECT(options_parse_ra("br-lan=M0O0", &ra, error, sizeof(error)) && ra.flags == 0);
+    EXPECT(options_parse_ra("br-lan=M1O1", &ra, error, sizeof(error)) &&
+           ra.flags == (L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER));
+    EXPECT(options_parse_ra("br-lan=learn", &ra, error, sizeof(error)) && ra.learn && ra.flags == 0);
+
+    EXPECT(!options_parse_ra("br-lan", &ra, error, sizeof(error)));
+    EXPECT(strstr(error, "expected BRIDGE=MxOy or BRIDGE=learn") != NULL);
+    EXPECT(!options_parse_ra("=M0O1", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("a/b=M0O1", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("sixteen-chars-xx=M0O1", &ra, error, sizeof(error)));
+    EXPECT(options_parse_ra("fifteen-chars-x=M0O1", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("br-lan=", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("br-lan=M2O0", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("br-lan=M0O1x", &ra, error, sizeof(error)));
+    EXPECT(!options_parse_ra("br-lan=other-config", &ra, error, sizeof(error)));
+    EXPECT(strcmp(error, "invalid RA flags 'other-config' for br-lan; expected MxOy or learn") == 0);
+
+    EXPECT(parse(&options, error, "-i", "l2vl0", "-r", "br-lan=M0O1", "-r", "br-guest=learn", NULL) == OPTIONS_RUN);
+    EXPECT(options.ra_count == 2 && options_find_ra(&options, "br-guest") == &options.ra[1]);
+    EXPECT(options_find_ra(&options, "br-lan2") == NULL && options_find_ra(&options, "") == NULL);
+    /* A bridge given twice keeps its last flags. */
+    EXPECT(parse(&options, error, "-i", "l2vl0", "-r", "br-lan=M0O1", "-r", "br-lan=M1O1", NULL) == OPTIONS_RUN);
+    EXPECT(options.ra_count == 1 && options.ra[0].flags == (L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER));
+    EXPECT(parse(&options, error, "-i", "l2vl0", "-r", "br-lan=M3O1", NULL) == OPTIONS_INVALID);
+    EXPECT(parse(&options, error, "-i", "l2vl0", NULL) == OPTIONS_RUN && options.ra_count == 0);
+
+    for (unsigned int count = OPTIONS_MAX_DEVICES; count <= OPTIONS_MAX_DEVICES + 1; count++) {
+        static char arguments[OPTIONS_MAX_DEVICES + 1][32];
+        char *argv[2 * (OPTIONS_MAX_DEVICES + 1) + 4];
+        int argc = 0;
+
+        argv[argc++] = (char *)"l2dns6rw";
+        argv[argc++] = (char *)"-i";
+        argv[argc++] = (char *)"l2vl0";
+        for (unsigned int i = 0; i < count; i++) {
+            snprintf(arguments[i], sizeof(arguments[i]), "br%u=M0O1", i);
+            argv[argc++] = (char *)"-r";
+            argv[argc++] = arguments[i];
+        }
+        argv[argc] = NULL;
+        EXPECT(options_parse(&options, argc, argv, error, sizeof(error)) ==
+               (count <= OPTIONS_MAX_DEVICES ? OPTIONS_RUN : OPTIONS_INVALID));
+    }
+    EXPECT(strstr(error, "too many bridges") != NULL);
+
+    EXPECT(strcmp(events_ra_flags(0), "M0O0") == 0 && strcmp(events_ra_flags(L2DNS6RW_RA_FLAG_MANAGED), "M1O0") == 0);
+    /* Only M and O are shown: the other flag bits are never changed. */
+    EXPECT(strcmp(events_ra_flags(0x3f), "M0O0") == 0);
+}
+
 static void snapshot_add(struct dns_snapshot *snapshot, const char *name, const char *text)
 {
     snprintf(snapshot->entries[snapshot->count].name, IF_NAMESIZE, "%s", name);
@@ -188,9 +247,11 @@ static void test_event_lines(void)
     value.removed = 1;
     value.length_before = 104;
     value.length_after = 48;
+    value.flags_before = L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER;
+    value.flags_after = L2DNS6RW_RA_FLAG_OTHER;
     events_format(&value, "l2vl0", line, sizeof(line));
-    EXPECT(strcmp(line, "dev=l2vl0 type=RA from=fe80::a rewritten router-lifetime=1800->0 rdnss-options=2 "
-                        "rdnss-addresses=3 removed=1 bytes=104->48") == 0);
+    EXPECT(strcmp(line, "dev=l2vl0 type=RA from=fe80::a rewritten router-lifetime=1800->0 flags=M1O1->M0O1 "
+                        "rdnss-options=2 rdnss-addresses=3 removed=1 bytes=104->48") == 0);
 
     value.changed_lifetime = 0;
     value.lifetime = 0;
@@ -239,6 +300,7 @@ int main(void)
     test_options();
     test_dns_selection();
     test_event_lines();
+    test_ra_options();
     printf("%u checks, %u failures\n", checks, failures);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -2,10 +2,13 @@
 """frames.py: builds the VM test frames and checks the frames captured after
 the bridge, using only the standard library.
 
-  frames.py write DIRECTORY           writes ra.bin, dhcp.bin and send.bin
-  frames.py check MODE DNS PCAP       checks a capture; MODE is rewrite,
+  frames.py write DIRECTORY           writes ra.bin, dhcp.bin, send.bin and
+                                      own.bin (an RA the VM itself sends on
+                                      the bridge, M=1 O=1)
+  frames.py check MODE DNS FLAGS PCAP checks a capture; MODE is rewrite,
                                       dropped or unchanged, DNS the expected
-                                      servers, comma-separated
+                                      servers, comma-separated, FLAGS the
+                                      remote RA's expected flags byte in hex
 
 Each .bin file holds frames as a 2-byte big-endian length and the bytes, as
 send-frames.c reads them. check prints one line per verdict and exits 1 when
@@ -19,6 +22,7 @@ SRC_MAC = bytes.fromhex("02000000000a")
 DST_MAC = bytes.fromhex("02000000000b")
 ALL_NODES_MAC = bytes.fromhex("333300000001")
 ROUTER = ipaddress.IPv6Address("fe80::a").packed
+OWN_ROUTER = ipaddress.IPv6Address("fe80::1").packed  # the VM itself, in relay mode
 CLIENT = ipaddress.IPv6Address("fe80::b").packed
 ALL_NODES = ipaddress.IPv6Address("ff02::1").packed
 REMOTE_DNS = ipaddress.IPv6Address("fd99::1").packed
@@ -51,16 +55,22 @@ def nd_option(kind, body):
     return struct.pack("!BB", kind, (len(padded) + 2) // 8) + padded
 
 
-def router_advertisement(extra_options=b""):
+def router_advertisement(extra_options=b"", source=ROUTER, flags=0):
     options = (
         nd_option(1, SRC_MAC)
+        + nd_option(5, b"\0\0" + struct.pack("!I", 1500))
         + nd_option(25, b"\0\0" + struct.pack("!I", 600) + REMOTE_DNS)
         + nd_option(31, b"\0\0" + struct.pack("!I", 600) + DOMAIN)
         + extra_options
     )
-    icmp = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0) + options
-    icmp = icmp[:2] + struct.pack("!H", upper_checksum(ROUTER, ALL_NODES, 58, icmp)) + icmp[4:]
-    return ipv6_frame(ALL_NODES_MAC, ROUTER, ALL_NODES, 58, icmp, 255)
+    icmp = struct.pack("!BBHBBHII", 134, 0, 0, 64, flags, 1800, 0, 0) + options
+    icmp = icmp[:2] + struct.pack("!H", upper_checksum(source, ALL_NODES, 58, icmp)) + icmp[4:]
+    return ipv6_frame(ALL_NODES_MAC, source, ALL_NODES, 58, icmp, 255)
+
+
+def own_advertisement():
+    # What odhcpd relays from upstream: M=1 O=1.
+    return router_advertisement(source=OWN_ROUTER, flags=0xC0)
 
 
 def send_advertisement():
@@ -127,7 +137,7 @@ def dhcp_options(data):
     return options
 
 
-def check(mode, dns, path):
+def check(mode, dns, flags, path):
     expected_dns = b"".join(ipaddress.IPv6Address(server).packed for server in dns.split(",")) if mode == "rewrite" else None
     results = []
 
@@ -141,7 +151,8 @@ def check(mode, dns, path):
             continue
         ip = frame[14:]
         src, dst, protocol, payload = ip[8:24], ip[24:40], ip[6], ip[40:]
-        if protocol == 58 and payload[0] == 134:
+        # The VM's own RA (relay mode) also reaches the capture; only remote RAs count.
+        if protocol == 58 and payload[0] == 134 and src == ROUTER:
             seen["ra"].append((src, dst, payload, frame))
         elif protocol == 17 and struct.unpack("!HH", payload[:4]) == (547, 546):
             seen["dhcp"].append((src, dst, payload, frame))
@@ -167,6 +178,8 @@ def check(mode, dns, path):
         expect(struct.unpack("!H", icmp[6:8])[0] == 0, "RA router lifetime is 0")
         expect(rdnss == [expected_dns], f"RA RDNSS is [{dns}]")
         expect(31 not in kinds, "RA DNSSL removed")
+        expect(5 not in kinds, "RA MTU option removed")
+        expect(icmp[5] == int(flags, 16), f"RA flags byte is {flags} (got {icmp[5]:02x})")
         expect(1 in kinds and 12 not in kinds, "RA source link-layer option kept, no SEND option")
         expect(checksum(src + dst + struct.pack("!IxxxB", len(icmp), 58) + icmp) == 0xFFFF,
                "RA ICMPv6 checksum valid")
@@ -191,9 +204,10 @@ def main():
         write_frames(f"{directory}/ra.bin", [router_advertisement()])
         write_frames(f"{directory}/dhcp.bin", [dhcpv6_reply()])
         write_frames(f"{directory}/send.bin", [send_advertisement()])
+        write_frames(f"{directory}/own.bin", [own_advertisement()])
         return 0
-    if len(sys.argv) == 5 and sys.argv[1] == "check":
-        return 0 if check(sys.argv[2], sys.argv[3], sys.argv[4]) else 1
+    if len(sys.argv) == 6 and sys.argv[1] == "check":
+        return 0 if check(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]) else 1
     print(__doc__, file=sys.stderr)
     return 2
 

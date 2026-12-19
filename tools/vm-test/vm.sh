@@ -5,12 +5,14 @@
 #                               vB-br; their peers vA (sender) and vB (capture)
 #                               stay outside the bridge with IPv6 disabled;
 #                               br-l2t holds fd00:abcd::1/64
-#   vm.sh start [ARG...]        starts the daemon on vA-br with ARG... (-d, -v)
+#   vm.sh start [ARG...]        starts the daemon on vA-br with ARG... (-d, -r, -v)
 #                               and waits until it has attached
 #   vm.sh stop                  stops the daemon (the pinned program stays)
 #   vm.sh detach                detaches the program (l2dns6rw -D)
-#   vm.sh send NAME             captures on vB while sending ra.bin, dhcp.bin
-#                               and send.bin from vA, into NAME.pcap
+#   vm.sh send NAME [own]       captures on vB while sending ra.bin, dhcp.bin
+#                               and send.bin from vA, into NAME.pcap; with
+#                               own, first sends own.bin out of br-l2t itself,
+#                               as odhcpd relaying an RA would
 #   vm.sh recreate              deletes and recreates the vA-br port, then
 #                               waits until the daemon has re-attached
 #   vm.sh ula del|add           removes or restores br-l2t's ULA
@@ -80,6 +82,9 @@ send)
 	tcpdump -q -U -i vB -w "$dir/$2.pcap" ip6 2>/dev/null &
 	capture=$!
 	sleep 1
+	if [ "${3:-}" = own ]; then
+		"$dir/send-frames" br-l2t "$dir/own.bin" >/dev/null
+	fi
 	for frames in ra dhcp send; do
 		"$dir/send-frames" vA "$dir/$frames.bin" >/dev/null
 	done
@@ -123,7 +128,7 @@ teardown)
 	echo "teardown done"
 	;;
 *)
-	sed -n '2,20p' "$0" >&2
+	sed -n '2,23p' "$0" >&2
 	exit 2
 	;;
 esac

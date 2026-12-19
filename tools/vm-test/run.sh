@@ -15,8 +15,11 @@
 # (the second across a daemon restart, reusing the pinned link); the daemon
 # stopped (the pinned program keeps sanitizing); automatic mode (the bridge's
 # ULA); the port deleted and recreated (re-attached); automatic mode with no
-# ULA (dropped) and then a ULA added (rewritten again); detached (passed
+# ULA (dropped) and then a ULA added (rewritten again); the bridge's RA flags
+# (-r); relay mode, where the RA flags the VM itself sends on the bridge are
+# learned at its tcx egress and given to the remote RA; detached (passed
 # unchanged); a 30 s idle check of the daemon's wakeups; and the verbose log.
+# Every rewritten RA must have lost its MTU option.
 # Raw evidence (captures, logs, results) goes to build/vm-test/.
 #
 # Exit status: 0 all checks passed, 1 a check failed or the run broke.
@@ -43,7 +46,8 @@ python3 "$repo/tools/vm-test/frames.py" write "$out"
 echo "== VM preparation ($host)"
 remote 'mkdir -p /tmp/l2t'
 copy "$apk" "$host:/tmp/l2t/l2dns6rw.apk"
-copy "$out/send-frames" "$out/ra.bin" "$out/dhcp.bin" "$out/send.bin" "$repo/tools/vm-test/vm.sh" "$host:/tmp/l2t/"
+copy "$out/send-frames" "$out/ra.bin" "$out/dhcp.bin" "$out/send.bin" "$out/own.bin" "$repo/tools/vm-test/vm.sh" \
+	"$host:/tmp/l2t/"
 remote 'set -e
 	[ ! -f /tmp/l2t/vm.sh ] || sh /tmp/l2t/vm.sh teardown >/dev/null 2>&1 || true
 	apk update >/dev/null
@@ -60,10 +64,12 @@ fail() {
 	status=1
 }
 
-check() { # NAME MODE DNS
-	vm send "$1"
+# The remote RA's flags byte, M=0 O=0 unless the bridge has RA flags (-r).
+check() { # NAME MODE DNS [FLAGS [own]]
+	vm send "$1" "${5:-}"
 	copy "$host:/tmp/l2t/$1.pcap" "$out/$1.pcap"
-	python3 "$repo/tools/vm-test/frames.py" check "$2" "$3" "$out/$1.pcap" | tee "$out/$1.result" || status=1
+	python3 "$repo/tools/vm-test/frames.py" check "$2" "$3" "${4:-00}" "$out/$1.pcap" | tee "$out/$1.result" ||
+		status=1
 	grep -q '^FAIL' "$out/$1.result" && status=1 || true
 }
 
@@ -97,21 +103,35 @@ check no-ula dropped -
 vm ula add
 check ula-added rewrite fd00:abcd::1
 
+echo "== the bridge's RA flags"
+vm stop
+vm start -v -r br-l2t=M1O0
+check bridge-flags rewrite fd00:abcd::1 80
+
+echo "== relay mode: the RA flags this router sends on the bridge are learned"
+vm stop
+vm start -v -r br-l2t=learn
+check learned rewrite fd00:abcd::1 c0 own
+
 echo "== idle"
 vm idle 30 | tee "$out/idle.txt"
 grep -q '(+0)$' "$out/idle.txt" || fail "the idle daemon woke up"
 
 echo "== verbose log"
 remote 'cat /tmp/l2t/daemon.log' >"$out/daemon.log"
-grep -q 'dev=vA-br type=RA from=fe80::a rewritten router-lifetime=1800->0 rdnss-options=1' "$out/daemon.log" ||
-	fail "no RA rewrite line in the log"
+grep -q 'dev=vA-br type=RA from=fe80::a rewritten router-lifetime=1800->0 flags=M0O0->M0O0 rdnss-options=1' \
+	"$out/daemon.log" || fail "no RA rewrite line in the log"
+grep -q 'flags=M0O0->M1O1' "$out/daemon.log" || fail "no RA rewrite with learned flags in the log"
+grep -q 'vA-br: RA flags M1O0(br-l2t)' "$out/daemon.log" || fail "no RA flags line in the log"
+grep -q 'vA-br: RA flags learned from br-l2t' "$out/daemon.log" || fail "no learned RA flags line in the log"
+grep -q 'br-l2t: learning the RA flags this router sends on it' "$out/daemon.log" || fail "no learner line in the log"
 grep -q 'dev=vA-br type=DHCPv6-Reply from=fe80::a rewritten dns-options=1' "$out/daemon.log" ||
 	fail "no DHCPv6 rewrite line in the log"
 grep -q 'DROP: SEND-signed or authenticated message needs a rewrite' "$out/daemon.log" ||
 	fail "no SEND drop line in the log"
 grep -q 'DROP: no DNS address for this device' "$out/daemon.log" || fail "no missing-DNS drop line in the log"
 grep -q 'no ULA on it or its bridge' "$out/daemon.log" || fail "no missing-ULA warning in the log"
-grep -E 'rewritten|DROP|ULA|sanitizing|stopping|packets' "$out/daemon.log" | head -n 12
+grep -E 'rewritten|DROP|ULA|sanitizing|RA flags|learning|stopping|packets' "$out/daemon.log" | head -n 16
 
 echo "== detached (passes unchanged)"
 vm stop

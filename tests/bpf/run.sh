@@ -20,7 +20,7 @@ if [ "$#" -eq 0 ]; then
 	triplet=$(cc -dumpmachine)
 	make -s -C "$repo/src" OBJECT_DIR="$out/src" BPF_INCLUDES="-I/usr/include/$triplet" "$out/src/l2dns6rw.bpf.o"
 	cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I"$repo/src" \
-		-o "$out/runner" "$repo/tests/bpf/runner.c" -lbpf
+		-o "$out/runner" "$repo/tests/bpf/runner.c" "$repo/src/options.c" -lbpf
 	sudo -n "$out/runner" "$out/src/l2dns6rw.bpf.o" "$out/cases.txt" >"$out/results.txt"
 else
 	host=$1
@@ -35,7 +35,7 @@ else
 		BPF_INCLUDES="-I$staging/usr/include -I$toolchain/include" "$object"
 	gcc=$(ls "$sdk"/staging_dir/toolchain-*/bin/*-openwrt-linux-musl-gcc | head -n 1)
 	STAGING_DIR=$sdk/staging_dir "$gcc" -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I"$repo/src" \
-		-isystem "$staging/usr/include" -o "$out/runner" "$repo/tests/bpf/runner.c" \
+		-isystem "$staging/usr/include" -o "$out/runner" "$repo/tests/bpf/runner.c" "$repo/src/options.c" \
 		-L"$staging/usr/lib" -Wl,-rpath-link,"$staging/usr/lib" -lbpf
 	# shellcheck disable=SC2086 # ssh_options holds separate options.
 	ssh $ssh_options "$host" 'mkdir -p /tmp/l2b-tests'

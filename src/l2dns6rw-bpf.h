@@ -15,6 +15,30 @@ struct l2dns6rw_dns {
     __u8 servers[L2DNS6RW_MAX_DNS_SERVERS][16];
 };
 
+/* RA M and O flags; the other bits of their byte are never changed. */
+#define L2DNS6RW_RA_FLAG_MANAGED 0x80
+#define L2DNS6RW_RA_FLAG_OTHER 0x40
+#define L2DNS6RW_RA_FLAGS_MASK (L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER)
+
+/*
+ * Value of the ra_flags map, keyed by the ingress device's ifindex: the M and
+ * O flags its bridge advertises locally. A device without an entry gets M=0
+ * O=0, as under a router that advertises nothing.
+ */
+struct l2dns6rw_ra_flags {
+    __u32 bridge; /* nonzero: the flags are learned, under this bridge's ifindex */
+    __u8 flags;   /* L2DNS6RW_RA_FLAG_*, when bridge is 0 */
+    __u8 padding[3];
+};
+
+/*
+ * Value of the learned map, keyed by a bridge's ifindex: the M and O flags of
+ * the last RA this router sent on it (relay mode, where they come upstream).
+ */
+struct l2dns6rw_learned {
+    __u8 flags;
+};
+
 /* Value of the settings map's only entry. */
 struct l2dns6rw_settings {
     __u32 verbose; /* nonzero: also report rewritten packets */
@@ -67,9 +91,11 @@ struct l2dns6rw_event {
     __u16 lifetime;        /* RA: the original router lifetime, in seconds */
     __u16 dns_options;     /* RDNSS or DHCPv6 DNS options in the original */
     __u16 dns_addresses;   /* addresses in those options */
-    __u16 removed;         /* DNSSL, PvD, Domain List and bad-length DNS options removed */
+    __u16 removed;         /* DNSSL, PvD, MTU, Domain List and bad-length DNS options removed */
     __u16 length_before;   /* L4 message length, in bytes */
     __u16 length_after;
+    __u8 flags_before; /* RA: M and O as they arrived (L2DNS6RW_RA_FLAGS_MASK) */
+    __u8 flags_after;  /* RA: M and O as they left */
     __u8 source[16];
 };
 

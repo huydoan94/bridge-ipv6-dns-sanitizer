@@ -1,6 +1,8 @@
 /*
  * l2dns6rw daemon: attaches the BPF sanitizer (l2dns6rw.bpf.c) to the
- * configured devices at tcx ingress and keeps its per-device DNS list current.
+ * configured devices at tcx ingress and keeps its per-device DNS list and RA
+ * flags (those of the device's bridge, from -r) current. On bridges whose RA
+ * flags are learned (relay mode), it attaches the learner at tcx egress.
  *
  * Everything is event-driven: the daemon sleeps in poll() until the kernel
  * reports a link or IPv6 address change (devices recreated, ULAs added or
@@ -38,12 +40,15 @@ struct device_state {
     bool has_automatic;
     bool reported_missing;
     bool reported_no_ula;
+    struct l2dns6rw_ra_flags ra_flags; /* what the ra_flags map holds for it */
+    bool has_ra_flags;                 /* false: not written since it was attached */
 };
 
 struct daemon {
     struct options options;
     struct program program;
     struct device_state devices[OPTIONS_MAX_DEVICES];
+    unsigned int learners[OPTIONS_MAX_DEVICES]; /* per -r entry: ifindex the learner is on, or 0 */
 };
 
 static volatile sig_atomic_t running = 1;
@@ -115,7 +120,64 @@ static void update_automatic_dns(
     log_info("%s: DNS %s(%s)", name, text, source);
 }
 
-/* Attaches to every present device and refreshes the dns map. */
+/* Points device's ra_flags entry at the -r flags of its bridge, else M=0 O=0. */
+static void update_ra_flags(struct daemon *daemon, const char *name, struct device_state *device)
+{
+    char master[IF_NAMESIZE] = "";
+    struct l2dns6rw_ra_flags flags;
+    const struct options_ra *ra;
+    const char *reason;
+
+    memset(&flags, 0, sizeof(flags));
+    dns_bridge_master(name, master);
+    ra = options_find_ra(&daemon->options, master);
+    if (ra != NULL && ra->learn)
+        flags.bridge = if_nametoindex(master);
+    else if (ra != NULL)
+        flags.flags = ra->flags;
+    if (device->has_ra_flags && memcmp(&device->ra_flags, &flags, sizeof(flags)) == 0)
+        return;
+    if (program_set_ra_flags(&daemon->program, device->ifindex, &flags) < 0) {
+        log_error("%s: could not store its RA flags: %s", name, strerror(errno));
+        return;
+    }
+    device->ra_flags = flags;
+    device->has_ra_flags = true;
+    if (ra != NULL && ra->learn) {
+        log_info("%s: RA flags learned from %s", name, master);
+        return;
+    }
+    reason = ra != NULL ? master : master[0] != '\0' ? "no RA flags for its bridge" : "not in a bridge";
+    log_info("%s: RA flags %s(%s)", name, events_ra_flags(flags.flags), reason);
+}
+
+/* Attaches the RA flags learner to each present bridge whose flags are learned. */
+static void synchronize_learners(struct daemon *daemon)
+{
+    const struct options *options = &daemon->options;
+    unsigned int ifindexes[OPTIONS_MAX_DEVICES];
+    unsigned int present = 0;
+
+    for (unsigned int i = 0; i < options->ra_count; i++) {
+        const char *bridge = options->ra[i].bridge;
+        const unsigned int ifindex = options->ra[i].learn ? if_nametoindex(bridge) : 0;
+
+        if (ifindex == 0) {
+            daemon->learners[i] = 0;
+            continue;
+        }
+        if (daemon->learners[i] != ifindex) {
+            if (program_attach_egress(&daemon->program, bridge, ifindex) < 0)
+                continue;
+            log_info("%s: learning the RA flags this router sends on it (relay mode)", bridge);
+            daemon->learners[i] = ifindex;
+        }
+        ifindexes[present++] = ifindex;
+    }
+    program_prune_learned(&daemon->program, ifindexes, present);
+}
+
+/* Attaches to every present device and refreshes the dns and ra_flags maps. */
 static void synchronize(struct daemon *daemon)
 {
     const struct options *options = &daemon->options;
@@ -148,6 +210,7 @@ static void synchronize(struct daemon *daemon)
             log_info("%s: sanitizing RA and DHCPv6 at ingress", name);
             device->ifindex = ifindex;
             device->has_automatic = false;
+            device->has_ra_flags = false;
             if (options->dns_count > 0 &&
                 program_set_dns(&daemon->program, ifindex, options->dns, options->dns_count) < 0)
                 log_error("%s: could not store its DNS servers: %s", name, strerror(errno));
@@ -155,14 +218,24 @@ static void synchronize(struct daemon *daemon)
         ifindexes[present++] = ifindex;
         if (have_snapshot)
             update_automatic_dns(daemon, name, device, &snapshot);
+        update_ra_flags(daemon, name, device);
     }
     program_prune_dns(&daemon->program, ifindexes, present);
+    program_prune_ra_flags(&daemon->program, ifindexes, present);
+    synchronize_learners(daemon);
 }
 
 static int run(struct daemon *daemon)
 {
+    const char *learning[OPTIONS_MAX_DEVICES];
+    unsigned int learning_count = 0;
     struct pollfd fds[2];
     int netlink;
+
+    for (unsigned int i = 0; i < daemon->options.ra_count; i++) {
+        if (daemon->options.ra[i].learn)
+            learning[learning_count++] = daemon->options.ra[i].bridge;
+    }
 
     netlink = netlink_open();
     if (netlink < 0) {
@@ -170,7 +243,13 @@ static int run(struct daemon *daemon)
         return EXIT_FAILURE;
     }
     /* Subscribed before the first scan, so no change between them is missed. */
-    program_release_others(&daemon->program, daemon->options.devices, daemon->options.device_count);
+    program_release_others(
+        &daemon->program,
+        daemon->options.devices,
+        daemon->options.device_count,
+        learning,
+        learning_count
+    );
     synchronize(daemon);
 
     fds[0].fd = netlink;

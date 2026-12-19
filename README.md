@@ -36,6 +36,9 @@ or drop  or drop    |
 Router Advertisements:
 
 - Router Lifetime -> `0`
+- M and O flags (`0x80`, `0x40`) -> those the device's bridge advertises
+  locally (see [RA flags](#ra-flags)); the other bits of that byte are kept
+- MTU option 5 -> removed, so the local MTU stays the only one clients hear
 - the first RDNSS option -> the device's DNS list
 - later RDNSS options -> removed
 - DNSSL option 31 -> removed
@@ -49,6 +52,10 @@ DHCPv6 Advertise/Reply packets (`547 -> 546`):
 
 A message without an RDNSS or DNS option gets none added. Other options are
 kept in their order.
+
+M, O, MTU and DNS options apply to the whole link, not just to the router
+that sent them: a remote RA with M=1 would make local clients solicit DHCPv6
+that no local server answers, and its MTU would replace the local one.
 
 The DNS list is `dns_server` when configured. Without it, each device uses
 its own first ULA (`fc00::/7`), else the first ULA of its bridge. The daemon
@@ -92,6 +99,12 @@ or upgrade never leaves a gap.
 A device that disappears and reappears (for example when netifd recreates the
 VXLAN port) is attached again as soon as the kernel reports it. A device
 removed from the configuration is detached at the next start.
+
+On a bridge whose RA flags are learned (relay mode, below), a second small
+program at tcx egress of the bridge records the M and O flags of each RA the
+router itself sends there. It never changes or stops a packet and returns
+`TCX_NEXT`, so later tcx programs and tc filters (SQM, qosify) still run; its
+link is pinned too, as `egress-<bridge>`.
 
 To detach everything:
 
@@ -160,8 +173,9 @@ dependencies recursively instead.
 ## Tests
 
 - `sh tools/host-test.sh`: the daemon's logic (option parsing, automatic DNS
-  selection, log lines) and the init script, with the host compiler.
-- `sh tests/bpf/run.sh [HOST]`: 55 packet cases run through the program in a
+  selection, RA flags, log lines) and the init script (including the RA flags
+  it reads from UCI), with the host compiler.
+- `sh tests/bpf/run.sh [HOST]`: 77 packet cases run through the programs in a
   kernel with `BPF_PROG_TEST_RUN`, natively with sudo or on a test VM.
 - `sh tools/vm-test/run.sh [HOST]`: the installed package on an OpenWrt VM,
   through a real bridge: rewrites, restarts, device recreation, automatic
@@ -209,6 +223,26 @@ each device's own or its bridge's ULA is used.
 
 `verbose` also logs each rewritten packet. Drops are always logged.
 
+### RA flags
+
+RAs arriving on a device get the M and O flags that the device's bridge
+advertises locally, as odhcpd would: from the `dhcp` section whose
+`interface` (or section name) has the bridge as `network.<interface>.device`,
+for example `dhcp.lan` for `br-lan`. The init script reads it at start, and
+the service restarts when the `dhcp` or `network` config changes. odhcpd's
+ubus interface does not report its effective RA flags, so UCI is the source.
+
+| Local `ra` | Local `dhcpv6` | M and O |
+| --- | --- | --- |
+| `server` | any | `ra_flags`; unset means `other-config` (M=0, O=1), `none` M=0, O=0 |
+| `relay` | `relay` | upstream's: odhcpd passes them through, so they are learned from the RAs the router sends on the bridge |
+| `relay` | other | `ra_flags`, as for `server` |
+| `hybrid` | any | learned, since odhcpd decides at run time |
+| `disabled` or unset | any | M=0, O=0: the router advertises nothing |
+
+Until a learned bridge has sent an RA, M and O pass unchanged. A device
+outside a bridge, or whose bridge has no `dhcp` section, gets M=0, O=0.
+
 Configure a DNS list and restart the service:
 
 ```sh
@@ -239,7 +273,8 @@ Examples:
 ```text
 l2vl0: sanitizing RA and DHCPv6 at ingress
 l2vl0: DNS fd00:abcd::1(br-lan)
-dev=l2vl0 type=RA from=fe80::a rewritten router-lifetime=1800->0 rdnss-options=1 rdnss-addresses=1 removed=1 bytes=72->48
+l2vl0: RA flags M0O1(br-lan)
+dev=l2vl0 type=RA from=fe80::a rewritten router-lifetime=180->0 flags=M1O1->M0O1 rdnss-options=1 rdnss-addresses=1 removed=2 bytes=80->48
 dev=l2vl0 type=RA from=fe80::a DROP: SEND-signed or authenticated message needs a rewrite
 packets seen=6 changed=4 unchanged=0 dropped=2
 ```

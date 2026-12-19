@@ -24,6 +24,8 @@ struct program {
     void *context;
     const char *pin_path;
     int dns_fd;
+    int ra_flags_fd;
+    int learned_fd;
     int counters_fd;
 };
 
@@ -39,8 +41,17 @@ int program_open(
 /* Attaches to device (ifindex) at tcx ingress, reusing its pinned link. */
 int program_attach(struct program *program, const char *device, unsigned int ifindex);
 
-/* Detaches pinned links of devices not in devices[]. */
-void program_release_others(const struct program *program, const char *const *devices, unsigned int count);
+/* Attaches the RA flags learner to bridge (ifindex) at tcx egress, likewise. */
+int program_attach_egress(struct program *program, const char *bridge, unsigned int ifindex);
+
+/* Detaches pinned links of devices not in devices[] and learners of bridges not in bridges[]. */
+void program_release_others(
+    const struct program *program,
+    const char *const *devices,
+    unsigned int device_count,
+    const char *const *bridges,
+    unsigned int bridge_count
+);
 
 int program_set_dns(
     const struct program *program,
@@ -52,6 +63,15 @@ bool program_has_dns(const struct program *program, unsigned int ifindex);
 
 /* Removes DNS entries whose ifindex is not in ifindexes[]. */
 void program_prune_dns(const struct program *program, const unsigned int *ifindexes, unsigned int count);
+
+/* Stores the M and O flags that RAs arriving on ifindex get. */
+int program_set_ra_flags(const struct program *program, unsigned int ifindex, const struct l2dns6rw_ra_flags *flags);
+
+/* Removes RA flags entries whose ifindex is not in ifindexes[]. */
+void program_prune_ra_flags(const struct program *program, const unsigned int *ifindexes, unsigned int count);
+
+/* Removes learned RA flags of bridges whose ifindex is not in ifindexes[]. */
+void program_prune_learned(const struct program *program, const unsigned int *ifindexes, unsigned int count);
 
 int program_events_fd(const struct program *program);
 void program_consume_events(const struct program *program);

@@ -22,9 +22,11 @@ define Package/l2dns6rw/description
 	eBPF sanitizer for bridged IPv6 configuration traffic, attached at tcx
 	ingress of the configured devices (for example a VXLAN port). It keeps
 	Router Advertisement prefix/route information and DHCPv6 address
-	assignments, neutralizes the RA default-router lifetime, normalizes RA
-	RDNSS and DHCPv6 DNS option 23 to the configured DNS list, or to the
-	device's own ULA when no list is set, and removes DNS search lists.
+	assignments, neutralizes the RA default-router lifetime, sets the RA
+	M/O flags to those the bridge advertises locally, removes RA MTU
+	options, normalizes RA RDNSS and DHCPv6 DNS option 23 to the configured
+	DNS list, or to the device's own ULA when no list is set, and removes
+	DNS search lists.
 endef
 
 define Package/l2dns6rw/conffiles

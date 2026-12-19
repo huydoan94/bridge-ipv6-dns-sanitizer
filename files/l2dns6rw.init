@@ -22,6 +22,58 @@ service_log()
 	logger -s -t "$CONF" -p "daemon.$priority" "$*"
 }
 
+# Sets RA_FLAGS to the M and O flags of odhcpd ra_flags words, as MxOy. As
+# in odhcpd, an unknown word ends the list (the words before it count).
+ra_flags_text()
+{
+	local section="$1" words="$2" word managed=0 other=0
+
+	for word in $words; do
+		case "$word" in
+			managed-config) managed=1 ;;
+			other-config) other=1 ;;
+			home-agent|none) ;;
+			*)
+				service_log warn "dhcp.$section.ra_flags has unknown value '$word'"
+				break
+				;;
+		esac
+	done
+	RA_FLAGS="M${managed}O${other}"
+}
+
+# Passes the M and O flags that a dhcp section's interface device (for
+# example br-lan) advertises, which RAs arriving on that bridge's sanitized
+# ports get. As odhcpd does: ra 'server' advertises ra_flags (unset:
+# other-config); ra 'relay' passes upstream's flags when dhcpv6 relays too,
+# else ra_flags; ra 'hybrid' becomes one of those at run time; anything else
+# advertises nothing (M0O0). Upstream and run-time flags are not in UCI, so
+# they are learned from the RAs this router sends on the bridge.
+append_ra_flags()
+{
+	local section="$1" interface device ra dhcpv6 ra_flags
+
+	config_get interface "$section" interface "$section"
+	device=$(uci_get network "$interface" device)
+	[ -n "$device" ] || return 0
+	config_get ra "$section" ra
+	config_get dhcpv6 "$section" dhcpv6
+	config_get ra_flags "$section" ra_flags other-config
+	case "$ra" in
+		server) ra_flags_text "$section" "$ra_flags" ;;
+		relay)
+			if [ "$dhcpv6" = relay ]; then
+				RA_FLAGS=learn
+			else
+				ra_flags_text "$section" "$ra_flags"
+			fi
+			;;
+		hybrid) RA_FLAGS=learn ;;
+		*) RA_FLAGS=M0O0 ;;
+	esac
+	procd_append_param command -r "$device=$RA_FLAGS"
+}
+
 start_service()
 {
 	local device devices dns_server dns_servers verbose
@@ -52,6 +104,8 @@ start_service()
 	for dns_server in $dns_servers; do
 		procd_append_param command -d "$dns_server"
 	done
+	config_load dhcp
+	config_foreach append_ra_flags dhcp
 	[ "$verbose" -eq 1 ] && procd_append_param command -v
 	procd_set_param respawn "$RESPAWN_THRESHOLD_SECONDS" "$RESPAWN_DELAY_SECONDS" "$RESPAWN_RETRY_LIMIT"
 	procd_set_param stdout 1
@@ -69,5 +123,5 @@ detach()
 
 service_triggers()
 {
-	procd_add_reload_trigger "$CONF"
+	procd_add_reload_trigger "$CONF" dhcp network
 }

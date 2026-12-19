@@ -38,6 +38,13 @@ const char *events_reason(unsigned int reason)
     }
 }
 
+const char *events_ra_flags(unsigned int flags)
+{
+    static const char *const texts[] = {"M0O0", "M0O1", "M1O0", "M1O1"};
+
+    return texts[(flags & L2DNS6RW_RA_FLAGS_MASK) >> 6];
+}
+
 static const char *kind_name(unsigned int kind)
 {
     switch (kind) {
@@ -66,12 +73,14 @@ void events_format(const struct l2dns6rw_event *event, const char *device, char 
             snprintf(
                 line,
                 size,
-                "dev=%s type=RA from=%s rewritten router-lifetime=%u->%u rdnss-options=%u rdnss-addresses=%u "
-                "removed=%u bytes=%u->%u",
+                "dev=%s type=RA from=%s rewritten router-lifetime=%u->%u flags=%s->%s rdnss-options=%u "
+                "rdnss-addresses=%u removed=%u bytes=%u->%u",
                 device,
                 source,
                 event->lifetime,
                 event->changed_lifetime ? 0U : event->lifetime,
+                events_ra_flags(event->flags_before),
+                events_ra_flags(event->flags_after),
                 event->dns_options,
                 event->dns_addresses,
                 event->removed,

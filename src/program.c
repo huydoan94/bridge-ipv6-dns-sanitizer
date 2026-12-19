@@ -16,11 +16,14 @@
 #include "log.h"
 
 #define PROGRAM_NAME "l2dns6rw_ingress"
-#define LINK_PREFIX "link-"
+#define EGRESS_PROGRAM_NAME "l2dns6rw_egress"
+#define LINK_PREFIX "link-"     /* pinned ingress link of a device */
+#define EGRESS_PREFIX "egress-" /* pinned egress link of a bridge */
+#define PIN_NAME_SIZE (sizeof(EGRESS_PREFIX) + IF_NAMESIZE)
 
-/* The daemon's handles on the links it attached, by device. */
+/* The daemon's handles on the links it attached, by pin name. */
 static struct {
-    char device[IF_NAMESIZE];
+    char name[PIN_NAME_SIZE];
     struct bpf_link *link;
 } attached[L2DNS6RW_MAX_DEVICES];
 
@@ -41,7 +44,7 @@ static int map_fd(const struct program *program, const char *name)
 /* Removes the pinned maps, so the next load creates them with this object's layout. */
 static void unpin_maps(const char *pin_path)
 {
-    static const char *const names[] = {"dns", "settings", "counters", "events"};
+    static const char *const names[] = {"dns", "ra_flags", "learned_flags", "settings", "counters", "events"};
     char path[PATH_MAX];
 
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -95,6 +98,8 @@ int program_open(
         return -1;
     }
     program->dns_fd = map_fd(program, "dns");
+    program->ra_flags_fd = map_fd(program, "ra_flags");
+    program->learned_fd = map_fd(program, "learned_flags");
     program->counters_fd = map_fd(program, "counters");
     if (bpf_map_update_elem(map_fd(program, "settings"), &key, &settings, BPF_ANY) < 0) {
         log_error("write settings: %s", strerror(errno));
@@ -110,13 +115,13 @@ int program_open(
     return 0;
 }
 
-/* The slot holding device's link, else a free one; -1 when all are taken. */
-static int device_slot(const char *device)
+/* The slot holding the link pinned as name, else a free one; -1 when all are taken. */
+static int link_slot(const char *name)
 {
     int free_slot = -1;
 
     for (int i = 0; i < L2DNS6RW_MAX_DEVICES; i++) {
-        if (attached[i].link != NULL && strcmp(attached[i].device, device) == 0)
+        if (attached[i].link != NULL && strcmp(attached[i].name, name) == 0)
             return i;
         if (attached[i].link == NULL && free_slot < 0)
             free_slot = i;
@@ -124,37 +129,48 @@ static int device_slot(const char *device)
     return free_slot;
 }
 
-/* True when link is a tcx ingress attachment on ifindex. */
-static bool link_attached_to(const struct bpf_link *link, unsigned int ifindex)
+/* True when link is a tcx attachment of the given type on ifindex. */
+static bool link_attached_to(const struct bpf_link *link, unsigned int ifindex, enum bpf_attach_type type)
 {
     struct bpf_link_info info;
     __u32 length = sizeof(info);
 
     memset(&info, 0, sizeof(info));
     return bpf_link_get_info_by_fd(bpf_link__fd(link), &info, &length) == 0 &&
-        info.type == BPF_LINK_TYPE_TCX && info.tcx.ifindex == ifindex;
+        info.type == BPF_LINK_TYPE_TCX && info.tcx.ifindex == ifindex && info.tcx.attach_type == type;
 }
 
-int program_attach(struct program *program, const char *device, unsigned int ifindex)
+/* Attaches program_name to device at tcx, pinned as prefix + device. */
+static int attach(
+    struct program *program,
+    const char *program_name,
+    const char *prefix,
+    const char *device,
+    unsigned int ifindex
+)
 {
-    struct bpf_program *ingress = bpf_object__find_program_by_name(program->object, PROGRAM_NAME);
-    const int slot = device_slot(device);
-    char path[PATH_MAX];
+    struct bpf_program *bpf_program = bpf_object__find_program_by_name(program->object, program_name);
+    char name[PIN_NAME_SIZE], path[PATH_MAX];
+    enum bpf_attach_type type;
     struct bpf_link *link;
+    int slot;
 
-    if (ingress == NULL || slot < 0) {
-        log_error("cannot attach to %s: %s", device, ingress == NULL ? "no program" : "too many devices");
+    snprintf(name, sizeof(name), "%s%s", prefix, device);
+    slot = link_slot(name);
+    if (bpf_program == NULL || slot < 0) {
+        log_error("cannot attach to %s: %s", device, bpf_program == NULL ? "no program" : "too many devices");
         return -1;
     }
-    snprintf(path, sizeof(path), "%s/" LINK_PREFIX "%s", program->pin_path, device);
+    type = bpf_program__expected_attach_type(bpf_program);
+    snprintf(path, sizeof(path), "%s/%s", program->pin_path, name);
     bpf_link__destroy(attached[slot].link);
     attached[slot].link = NULL;
-    snprintf(attached[slot].device, sizeof(attached[slot].device), "%s", device);
+    snprintf(attached[slot].name, sizeof(attached[slot].name), "%s", name);
 
     /* A link pinned by an earlier run keeps working while it is replaced. */
     link = access(path, F_OK) == 0 ? bpf_link__open(path) : NULL;
     if (link != NULL) {
-        if (link_attached_to(link, ifindex) && bpf_link__update_program(link, ingress) == 0) {
+        if (link_attached_to(link, ifindex, type) && bpf_link__update_program(link, bpf_program) == 0) {
             attached[slot].link = link;
             return 0;
         }
@@ -163,7 +179,7 @@ int program_attach(struct program *program, const char *device, unsigned int ifi
         bpf_link__destroy(link);
     }
     unlink(path);
-    link = bpf_program__attach_tcx(ingress, (int)ifindex, NULL);
+    link = bpf_program__attach_tcx(bpf_program, (int)ifindex, NULL);
     if (link == NULL) {
         log_error("attach to %s: %s", device, strerror(errno));
         return -1;
@@ -175,6 +191,16 @@ int program_attach(struct program *program, const char *device, unsigned int ifi
     }
     attached[slot].link = link;
     return 0;
+}
+
+int program_attach(struct program *program, const char *device, unsigned int ifindex)
+{
+    return attach(program, PROGRAM_NAME, LINK_PREFIX, device, ifindex);
+}
+
+int program_attach_egress(struct program *program, const char *bridge, unsigned int ifindex)
+{
+    return attach(program, EGRESS_PROGRAM_NAME, EGRESS_PREFIX, bridge, ifindex);
 }
 
 static bool listed(const char *name, const char *const *devices, unsigned int count)
@@ -199,7 +225,13 @@ static void release_link(const char *path)
     }
 }
 
-void program_release_others(const struct program *program, const char *const *devices, unsigned int count)
+void program_release_others(
+    const struct program *program,
+    const char *const *devices,
+    unsigned int device_count,
+    const char *const *bridges,
+    unsigned int bridge_count
+)
 {
     DIR *directory = opendir(program->pin_path);
     struct dirent *entry;
@@ -208,13 +240,23 @@ void program_release_others(const struct program *program, const char *const *de
     if (directory == NULL)
         return;
     while ((entry = readdir(directory)) != NULL) {
-        const char *device = entry->d_name + strlen(LINK_PREFIX);
+        const char *name = entry->d_name;
 
-        if (strncmp(entry->d_name, LINK_PREFIX, strlen(LINK_PREFIX)) != 0 || listed(device, devices, count))
+        if (strncmp(name, LINK_PREFIX, strlen(LINK_PREFIX)) == 0) {
+            name += strlen(LINK_PREFIX);
+            if (listed(name, devices, device_count))
+                continue;
+            log_info("detached from %s, which is no longer configured", name);
+        } else if (strncmp(name, EGRESS_PREFIX, strlen(EGRESS_PREFIX)) == 0) {
+            name += strlen(EGRESS_PREFIX);
+            if (listed(name, bridges, bridge_count))
+                continue;
+            log_info("stopped learning RA flags on %s, which no longer relays RAs", name);
+        } else {
             continue;
+        }
         snprintf(path, sizeof(path), "%s/%s", program->pin_path, entry->d_name);
         release_link(path);
-        log_info("detached from %s, which is no longer configured", device);
     }
     closedir(directory);
 }
@@ -246,13 +288,14 @@ bool program_has_dns(const struct program *program, unsigned int ifindex)
     return bpf_map_lookup_elem(program->dns_fd, &key, &value) == 0;
 }
 
-void program_prune_dns(const struct program *program, const unsigned int *ifindexes, unsigned int count)
+/* Removes the entries of an ifindex-keyed map whose key is not in ifindexes[]. */
+static void prune(int map, const unsigned int *ifindexes, unsigned int count)
 {
     __u32 key, next, stale[L2DNS6RW_MAX_DEVICES];
     unsigned int stale_count = 0;
     __u32 *previous = NULL;
 
-    while (bpf_map_get_next_key(program->dns_fd, previous, &next) == 0) {
+    while (bpf_map_get_next_key(map, previous, &next) == 0) {
         bool keep = false;
 
         for (unsigned int i = 0; i < count; i++)
@@ -263,7 +306,29 @@ void program_prune_dns(const struct program *program, const unsigned int *ifinde
         previous = &key;
     }
     for (unsigned int i = 0; i < stale_count; i++)
-        bpf_map_delete_elem(program->dns_fd, &stale[i]);
+        bpf_map_delete_elem(map, &stale[i]);
+}
+
+void program_prune_dns(const struct program *program, const unsigned int *ifindexes, unsigned int count)
+{
+    prune(program->dns_fd, ifindexes, count);
+}
+
+int program_set_ra_flags(const struct program *program, unsigned int ifindex, const struct l2dns6rw_ra_flags *flags)
+{
+    const __u32 key = ifindex;
+
+    return bpf_map_update_elem(program->ra_flags_fd, &key, flags, BPF_ANY);
+}
+
+void program_prune_ra_flags(const struct program *program, const unsigned int *ifindexes, unsigned int count)
+{
+    prune(program->ra_flags_fd, ifindexes, count);
+}
+
+void program_prune_learned(const struct program *program, const unsigned int *ifindexes, unsigned int count)
+{
+    prune(program->learned_fd, ifindexes, count);
 }
 
 int program_events_fd(const struct program *program)
@@ -320,6 +385,9 @@ int program_detach_all(const char *pin_path)
         if (strncmp(entry->d_name, LINK_PREFIX, strlen(LINK_PREFIX)) == 0) {
             release_link(path);
             log_info("detached from %s", entry->d_name + strlen(LINK_PREFIX));
+        } else if (strncmp(entry->d_name, EGRESS_PREFIX, strlen(EGRESS_PREFIX)) == 0) {
+            release_link(path);
+            log_info("stopped learning RA flags on %s", entry->d_name + strlen(EGRESS_PREFIX));
         } else {
             unlink(path);
         }

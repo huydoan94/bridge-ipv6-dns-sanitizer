@@ -4,8 +4,12 @@
  * replies at tcx ingress of the devices the daemon attaches it to (for
  * example a VXLAN port), before the bridge forwards them.
  *
- * RA: router lifetime -> 0; the first RDNSS option carries the device's DNS
- * list; later RDNSS, DNSSL and PvD options are removed. DHCPv6 Advertise and
+ * RA: router lifetime -> 0; M and O -> those the device's bridge advertises
+ * locally (the ra_flags map; in relay mode, those of the last RA this router
+ * sent on the bridge, which l2dns6rw_egress records), the other bits of that
+ * byte kept; MTU options removed, so the local MTU stays the only one; the
+ * first RDNSS option carries the device's DNS list; later RDNSS, DNSSL and
+ * PvD options are removed. DHCPv6 Advertise and
  * Reply: the first DNS Servers option carries the list; later ones and Domain
  * List options are removed. The daemon fills the dns map per ingress ifindex,
  * from configured servers or the device's own ULA.
@@ -62,7 +66,9 @@
 
 #define ICMPV6_ROUTER_ADVERT 134
 #define RA_HEADER_LEN 16
+#define RA_FLAGS_OFFSET 5
 #define RA_LIFETIME_OFFSET 6
+#define ND_OPT_MTU 5
 #define ND_OPT_RSA_SIGNATURE 12
 #define ND_OPT_PVD 21
 #define ND_OPT_RDNSS 25
@@ -92,6 +98,22 @@ struct {
     __type(value, struct l2dns6rw_dns);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } dns SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, L2DNS6RW_MAX_DEVICES);
+    __type(key, __u32);
+    __type(value, struct l2dns6rw_ra_flags);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} ra_flags SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, L2DNS6RW_MAX_DEVICES);
+    __type(key, __u32);
+    __type(value, struct l2dns6rw_learned);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} learned_flags SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -129,9 +151,11 @@ struct walk_state {
     __u32 position; /* next option in the input buffer */
     __u32 out;      /* bytes written to the output buffer */
     __u32 is_ra;
+    __u32 flags_before; /* RA: M and O as they arrived */
+    __u32 flags_after;  /* RA: M and O as they leave */
     __u32 dns_options;
     __u32 dns_addresses;
-    __u32 removed; /* DNSSL, PvD, Domain List and bad-length DNS options dropped */
+    __u32 removed; /* DNSSL, PvD, MTU, Domain List and bad-length DNS options dropped */
     __u32 changed;
     __u32 protected; /* SEND signature or DHCPv6 Authentication present */
     __u32 malformed;
@@ -180,6 +204,8 @@ static __always_inline int finish(
             event->removed = (__u16)state->removed;
             event->length_before = (__u16)state->len;
             event->length_after = verdict == L2DNS6RW_VERDICT_CHANGED ? (__u16)state->out : 0;
+            event->flags_before = (__u8)state->flags_before;
+            event->flags_after = (__u8)state->flags_after;
             __builtin_memcpy(event->source, &ip6->saddr, sizeof(event->source));
             bpf_ringbuf_submit(event, 0);
         }
@@ -310,6 +336,7 @@ __noinline int walk_option(struct walk_state *state)
         if (option_len == 0 || option_len > state->len - position)
             goto malformed;
         switch (input[position & BUFFER_MASK]) {
+        case ND_OPT_MTU: /* the remote link's MTU must not replace the local one */
         case ND_OPT_PVD:
         case ND_OPT_DNSSL:
             state->changed = 1;
@@ -575,8 +602,21 @@ int l2dns6rw_ingress(struct __sk_buff *skb)
     checksum_valid = fold(l4_sum(&ip6, (__u8)protocol, input, len)) == 0xffff;
 
     if (state.is_ra) {
+        const struct l2dns6rw_ra_flags *local = bpf_map_lookup_elem(&ra_flags, &state.ifindex);
+
         lifetime = input[RA_LIFETIME_OFFSET] << 8 | input[RA_LIFETIME_OFFSET + 1];
-        if (lifetime != 0)
+        /* M and O apply to the whole link, whichever router sent them. */
+        state.flags_before = input[RA_FLAGS_OFFSET] & L2DNS6RW_RA_FLAGS_MASK;
+        state.flags_after = 0;
+        if (local && local->bridge != 0) {
+            const struct l2dns6rw_learned *learned = bpf_map_lookup_elem(&learned_flags, &local->bridge);
+
+            /* Nothing learned yet: the upstream flags pass as they are. */
+            state.flags_after = learned ? learned->flags & L2DNS6RW_RA_FLAGS_MASK : state.flags_before;
+        } else if (local) {
+            state.flags_after = local->flags & L2DNS6RW_RA_FLAGS_MASK;
+        }
+        if (lifetime != 0 || state.flags_after != state.flags_before)
             state.changed = 1;
     } else {
         if (input[8] == DHCPV6_ADVERTISE) {
@@ -622,6 +662,7 @@ int l2dns6rw_ingress(struct __sk_buff *skb)
         return finish(&state, &ip6, kind, lifetime, L2DNS6RW_VERDICT_DROPPED, L2DNS6RW_REASON_TOO_LONG);
     len = (__u32)size;
     if (state.is_ra) {
+        output[RA_FLAGS_OFFSET] = (__u8)((output[RA_FLAGS_OFFSET] & ~L2DNS6RW_RA_FLAGS_MASK) | state.flags_after);
         output[RA_LIFETIME_OFFSET] = 0;
         output[RA_LIFETIME_OFFSET + 1] = 0;
         output[2] = 0;
@@ -650,6 +691,34 @@ int l2dns6rw_ingress(struct __sk_buff *skb)
             return finish(&state, &ip6, kind, lifetime, L2DNS6RW_VERDICT_DROPPED, L2DNS6RW_REASON_WRITE_FAILED);
     }
     return finish(&state, &ip6, kind, lifetime, L2DNS6RW_VERDICT_CHANGED, L2DNS6RW_REASON_NONE);
+}
+
+/*
+ * l2dns6rw_egress: at tcx egress of a bridge in RA relay mode, records the M
+ * and O flags of each RA this router sends there (odhcpd relaying upstream's
+ * flags) in the learned map under the bridge's ifindex. It never changes or
+ * stops a packet, and returns TCX_NEXT so later tcx programs and tc filters
+ * (SQM, qosify) on the bridge still run.
+ */
+SEC("tcx/egress")
+int l2dns6rw_egress(struct __sk_buff *skb)
+{
+    struct l2dns6rw_learned value;
+    __u8 next_header, head[RA_FLAGS_OFFSET + 1];
+    __u32 key;
+
+    if (skb->protocol != bpf_htons(ETH_P_IPV6))
+        return TCX_NEXT;
+    /* odhcpd sends RAs without extension headers. */
+    if (bpf_skb_load_bytes(skb, IPV6_OFFSET + 6, &next_header, 1) < 0 || next_header != NEXTHDR_ICMPV6)
+        return TCX_NEXT;
+    if (bpf_skb_load_bytes(skb, L3_PAYLOAD_OFFSET, head, sizeof(head)) < 0 || head[0] != ICMPV6_ROUTER_ADVERT ||
+        head[1] != 0)
+        return TCX_NEXT;
+    key = skb->ifindex;
+    value.flags = head[RA_FLAGS_OFFSET] & L2DNS6RW_RA_FLAGS_MASK;
+    bpf_map_update_elem(&learned_flags, &key, &value, BPF_ANY);
+    return TCX_NEXT;
 }
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

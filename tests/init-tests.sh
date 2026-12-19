@@ -21,13 +21,35 @@ config_load()
 	return 0
 }
 
+# dhcp sections are listed in TEST_DHCP_SECTIONS; option OPTION of section
+# SECTION is TEST_DHCP_<SECTION>_<OPTION>, and network.<IFACE>.device is
+# TEST_NETWORK_<IFACE>_device. Stub variables are prefixed stub_ so they do
+# not hide the caller's (the real config_get sets the caller's variable).
 config_get()
 {
+	local stub_value
+
 	case "$3" in
-		device) eval "$1=\$TEST_DEVICES" ;;
-		dns_server) eval "$1=\$TEST_DNS_SERVERS" ;;
-		*) eval "$1=" ;;
+		device) stub_value=$TEST_DEVICES ;;
+		dns_server) stub_value=$TEST_DNS_SERVERS ;;
+		*) eval "stub_value=\${TEST_DHCP_${2}_$3-}" ;;
 	esac
+	[ -n "$stub_value" ] || stub_value=${4-}
+	eval "$1=\$stub_value"
+}
+
+config_foreach()
+{
+	local stub_section
+
+	for stub_section in $TEST_DHCP_SECTIONS; do
+		"$1" "$stub_section"
+	done
+}
+
+uci_get()
+{
+	eval "printf '%s' \"\${TEST_NETWORK_${2}_$3-}\""
 }
 
 config_get_bool()
@@ -74,7 +96,7 @@ procd_close_instance()
 
 procd_add_reload_trigger()
 {
-	return 0
+	RELOAD_TRIGGERS="$*"
 }
 
 # rc.common's stop, and the daemon as detach() runs it.
@@ -116,6 +138,31 @@ reset_test_state()
 	PROCD_RESPAWN=
 	LOG_MESSAGES=
 	CALLS=
+	RELOAD_TRIGGERS=
+	for variable in $(set | sed -n 's/^\(TEST_\(DHCP\|NETWORK\)_[A-Za-z0-9_]*\)=.*/\1/p'); do
+		unset "$variable"
+	done
+	TEST_DHCP_SECTIONS=
+}
+
+# Starts the service with device l2vl0 and the dhcp sections the caller set
+# up; fails ($2) unless the daemon's command is "-i l2vl0" followed by $1.
+expect_ra()
+{
+	TEST_DEVICES='l2vl0'
+	PROCD_COMMAND=
+	start_service || fail "start_service returned an error ($2)"
+	[ "$PROCD_COMMAND" = "fake_daemon -i l2vl0$1" ] || fail "$2: $PROCD_COMMAND"
+}
+
+# One dhcp section lan on br-lan with ra $1 and dhcpv6 $2 ("-": unset).
+lan_section()
+{
+	reset_test_state
+	TEST_DHCP_SECTIONS='lan'
+	TEST_NETWORK_lan_device=br-lan
+	[ "$1" = - ] || TEST_DHCP_lan_ra=$1
+	[ "$2" = - ] || TEST_DHCP_lan_dhcpv6=$2
 }
 
 reset_test_state
@@ -153,6 +200,57 @@ fi
 expect_contains "$LOG_MESSAGES" "must hold IPv6 addresses" \
 	"an invalid configuration did not log the validation error"
 
+# RA flags by ra and dhcpv6 mode, as odhcpd advertises them.
+lan_section server -
+expect_ra " -r br-lan=M0O1" "ra server without ra_flags is not other-config"
+[ -z "$LOG_MESSAGES" ] || fail "valid RA flags logged: $LOG_MESSAGES"
+lan_section server relay
+TEST_DHCP_lan_ra_flags='managed-config other-config'
+expect_ra " -r br-lan=M1O1" "ra server did not pass its ra_flags"
+lan_section server server
+TEST_DHCP_lan_ra_flags='none'
+expect_ra " -r br-lan=M0O0" "ra_flags none was not M0O0"
+lan_section server -
+TEST_DHCP_lan_ra_flags='home-agent managed-config'
+expect_ra " -r br-lan=M1O0" "home-agent was not ignored"
+lan_section relay relay
+TEST_DHCP_lan_ra_flags='none'
+expect_ra " -r br-lan=learn" "ra and dhcpv6 relay did not learn upstream's flags"
+lan_section relay server
+expect_ra " -r br-lan=M0O1" "ra relay without dhcpv6 relay did not use ra_flags"
+lan_section relay -
+TEST_DHCP_lan_ra_flags='managed-config'
+expect_ra " -r br-lan=M1O0" "ra relay with dhcpv6 unset did not use ra_flags"
+lan_section hybrid server
+expect_ra " -r br-lan=learn" "ra hybrid did not learn its run-time flags"
+lan_section disabled server
+TEST_DHCP_lan_ra_flags='managed-config other-config'
+expect_ra " -r br-lan=M0O0" "ra disabled was not M0O0"
+lan_section - -
+expect_ra " -r br-lan=M0O0" "ra unset (odhcpd: disabled) was not M0O0"
+
+# As in odhcpd, an unknown ra_flags word ends the list.
+lan_section server -
+TEST_DHCP_lan_ra_flags='managed-config bogus other-config'
+expect_ra " -r br-lan=M1O0" "an unknown ra_flags word did not end the list"
+expect_contains "$LOG_MESSAGES" "dhcp.lan.ra_flags has unknown value 'bogus'" "an unknown ra_flags word was not logged"
+
+# The device of the section's interface option; sections without a device are skipped.
+reset_test_state
+TEST_DHCP_SECTIONS='lan6 wan guest'
+TEST_DHCP_lan6_interface=lan
+TEST_DHCP_lan6_ra=server
+TEST_NETWORK_lan_device=br-lan
+TEST_DHCP_wan_ra=server
+TEST_DHCP_guest_ra=relay
+TEST_DHCP_guest_dhcpv6=relay
+TEST_NETWORK_guest_device=br-guest
+expect_ra " -r br-lan=M0O1 -r br-guest=learn" "sections were not mapped to their interface devices"
+
+reset_test_state
+service_triggers
+[ "$RELOAD_TRIGGERS" = "l2dns6rw dhcp network" ] || fail "the service does not reload on dhcp and network changes: $RELOAD_TRIGGERS"
+
 reset_test_state
 detach
 [ "$CALLS" = " stop daemon -D" ] || fail "detach did not stop the service, then run the daemon with -D: $CALLS"
@@ -173,4 +271,4 @@ for type in $(printf '%s\n' "$specs" | sed "s/^'[a-z_]*://; s/'\$//" | grep -oE 
 	esac
 done
 
-printf 'PASS init script: devices, DNS servers, validation, datatypes and detach\n'
+printf 'PASS init script: devices, DNS servers, RA flags, validation, datatypes and detach\n'
