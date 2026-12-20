@@ -64,10 +64,17 @@ def mtu(value):
     return nd_option(5, b"\0\0" + struct.pack("!I", value))
 
 
+def route(prefix, length, lifetime=1800):
+    """A Route Information option (RFC 4191), as short as the prefix length allows."""
+    prefix_bytes = ipaddress.IPv6Address(prefix).packed[:0 if length == 0 else 8 if length <= 64 else 16]
+    return nd_option(24, struct.pack("!BBI", length, 0, lifetime) + prefix_bytes)
+
+
 def router_advertisement(extra_options=b"", source=ROUTER, flags=0):
     options = (
         nd_option(1, SRC_MAC)
         + mtu(1500)
+        + route("::", 0)
         + nd_option(25, b"\0\0" + struct.pack("!I", 600) + REMOTE_DNS)
         + nd_option(31, b"\0\0" + struct.pack("!I", 600) + DOMAIN)
         + extra_options
@@ -193,6 +200,7 @@ def check(mode, dns, flags, path):
         expect(rdnss == [expected_dns], f"RA RDNSS is [{dns}]")
         expect(31 not in kinds, "RA DNSSL removed")
         expect(5 not in kinds, "RA MTU option removed")
+        expect(24 not in kinds, "RA Route Information option removed")
         expect(icmp[5] == int(flags, 16), f"RA flags byte is {flags} (got {icmp[5]:02x})")
         expect(1 in kinds and 12 not in kinds, "RA source link-layer option kept, no SEND option")
         expect(checksum(src + dst + struct.pack("!IxxxB", len(icmp), 58) + icmp) == 0xFFFF,

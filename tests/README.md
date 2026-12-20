@@ -25,7 +25,7 @@ COVERAGE=1 sh tests/run-tests.sh    # gcov line and branch coverage
 
 ## BPF packet tests
 
-`tests/bpf/cases.py` builds 77 frames and the outcome each must have;
+`tests/bpf/cases.py` builds 82 frames and the outcome each must have;
 `tests/bpf/runner.c` runs the programs on them in a kernel with
 `BPF_PROG_TEST_RUN`, which needs root, and `cases.py check` verifies every
 rewrite option by option (the DNS list, removed and kept options, lengths,
@@ -37,7 +37,8 @@ AH) messages, bad and zero checksums, malformed options and headers, DNS
 options of a bad length, extension headers (within and beyond the limit),
 routing headers with and without segments left, fragments, jumbograms,
 truncation, the size and option limits, a device without DNS, traffic that
-is not a target, MTU options (removed, duplicated, of a bad length), RA flags
+is not a target, MTU and Route Information options (removed, duplicated, of
+a bad length), RA flags
 (the bridge's, none configured, learned, nothing learned yet, the other flag
 bits kept, SEND-signed), and the egress learner (RAs recorded and replaced,
 other traffic and RAs behind extension headers ignored, every packet passed

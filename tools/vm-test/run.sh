@@ -20,7 +20,7 @@
 # itself sends on the bridge are learned at its tcx egress, then given to the
 # remote RA; detached (passed unchanged); a 30 s idle check of the daemon's
 # wakeups; and the verbose log.
-# Every rewritten RA must have lost its MTU option.
+# Every rewritten RA must have lost its MTU and Route Information options.
 # Raw evidence (captures, logs, results) goes to build/vm-test/.
 #
 # Exit status: 0 all checks passed, 1 a check failed or the run broke.

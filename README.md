@@ -39,6 +39,8 @@ Router Advertisements:
 - M and O flags (`0x80`, `0x40`) -> those the device's bridge advertises
   locally (see [RA flags](#ra-flags)); the other bits of that byte are kept
 - MTU option 5 -> removed, so the local MTU stays the only one clients hear
+- Route Information option 24 -> removed, so clients learn no route through
+  the remote router
 - the first RDNSS option -> the device's DNS list
 - later RDNSS options -> removed
 - DNSSL option 31 -> removed
@@ -55,7 +57,11 @@ kept in their order.
 
 M, O, MTU and DNS options apply to the whole link, not just to the router
 that sent them: a remote RA with M=1 would make local clients solicit DHCPv6
-that no local server answers, and its MTU would replace the local one.
+that no local server answers, and its MTU would replace the local one. Route
+Information options (RFC 4191) install routes through the remote router: one
+for `::/0` gives clients a default route there even though the router
+lifetime is 0. Routes clients already learned from a remote RA stay until
+their own lifetime ends.
 
 The DNS list is `dns_server` when configured. Without it, each device uses
 its own first ULA (`fc00::/7`), else the first ULA of its bridge. The daemon
@@ -178,7 +184,7 @@ dependencies recursively instead.
 - `sh tools/host-test.sh`: the daemon's logic (option parsing, automatic DNS
   selection, RA flags, log lines) and the init script (including the RA flags
   it reads from UCI), with the host compiler.
-- `sh tests/bpf/run.sh [HOST]`: 77 packet cases run through the programs in a
+- `sh tests/bpf/run.sh [HOST]`: 82 packet cases run through the programs in a
   kernel with `BPF_PROG_TEST_RUN`, natively with sudo or on a test VM.
 - `sh tools/vm-test/run.sh [HOST]`: the installed package on an OpenWrt VM,
   through a real bridge: rewrites, restarts, device recreation, automatic

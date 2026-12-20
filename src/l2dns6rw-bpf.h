@@ -93,7 +93,7 @@ struct l2dns6rw_event {
     __u16 lifetime;        /* RA: the original router lifetime, in seconds */
     __u16 dns_options;     /* RDNSS or DHCPv6 DNS options in the original */
     __u16 dns_addresses;   /* addresses in those options */
-    __u16 removed;         /* DNSSL, PvD, MTU, Domain List and bad-length DNS options removed */
+    __u16 removed;         /* DNSSL, PvD, MTU, Route Information, Domain List and bad-length DNS options removed */
     __u16 length_before;   /* L4 message length, in bytes */
     __u16 length_after;
     __u8 flags_before; /* RA: M and O as they arrived (L2DNS6RW_RA_FLAGS_MASK) */

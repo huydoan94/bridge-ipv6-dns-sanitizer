@@ -8,7 +8,8 @@ Each ingress case is a frame, the device's DNS list (or none), its bridge's
 RA flags (or none) and learned RA flags (or none), and what the program must
 do: pass it untouched, drop it for a given reason, or rewrite it. A rewrite
 is checked option by option: the first DNS option carries exactly the
-device's list, removed options are gone (MTU options too, in an RA), every
+device's list, removed options are gone (MTU and Route Information options
+too, in an RA), every
 other option is kept in order, an RA's M and O flags are the bridge's (or
 the learned ones) with the rest of its header kept, lengths match, and the
 checksum is valid (or still invalid when it arrived invalid). Egress cases
@@ -23,7 +24,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "vm-test"))
-from frames import M, O, checksum, dhcp_options, mtu, nd_option, nd_options  # noqa: E402
+from frames import M, O, checksum, dhcp_options, mtu, nd_option, nd_options, route  # noqa: E402
 
 TCX_PASS = 0
 TCX_DROP = 2
@@ -201,6 +202,14 @@ def cases():
         case("ra-mtu-removed", ra_frame([SLLA, rdnss(ONE), mtu(1500), PREFIX], lifetime=0), "rewrite"),
         case("ra-mtu-duplicates", ra_frame([mtu(1500), rdnss(["fd99::1"]), mtu(1400)]), "rewrite"),
         case("ra-mtu-bad-length", ra_frame([nd_option(5, b"\0" * 14), rdnss(ONE)], lifetime=0), "rewrite"),
+        # Route Information: no route may lead through the remote router
+        case("ra-route-default", ra_frame([SLLA, rdnss(ONE), route("::", 0), PREFIX], lifetime=0), "rewrite"),
+        case("ra-route-prefixes", ra_frame([route("2001:db8::", 32), rdnss(ONE), route("2001:db8:1:2::", 64),
+                                            route("2001:db8:1:2:3::", 80)], lifetime=0), "rewrite"),
+        case("ra-route-zero-lifetime", ra_frame([route("::", 0, lifetime=0), rdnss(ONE)], lifetime=0), "rewrite"),
+        case("ra-route-only", ra_frame([SLLA, route("::", 0)], lifetime=0), "rewrite"),
+        case("ra-route-bad-length", ra_frame([nd_option(24, b"\x40\0" + b"\0" * 4), rdnss(ONE)], lifetime=0),
+             "rewrite"),
         # M and O: the bridge's own (none configured: M=0 O=0)
         case("ra-flags-cleared", ra_frame([rdnss(ONE)], lifetime=0, flags=M | O), "rewrite"),
         case("ra-flags-server", ra_frame([SLLA, rdnss(["fd99::1"]), PREFIX], lifetime=180, flags=M | O), "rewrite",
@@ -300,7 +309,7 @@ def check_rewrite(item, output, problems):
         problems.append("checksum is %s, expected %s" % ("valid" if valid else "invalid", "invalid" if valid else "valid"))
     if protocol == 58:
         before, after = nd_options(original[16:]), nd_options(l4[16:])
-        removed = {25, 31, 21, 5}
+        removed = {25, 31, 21, 5, 24}
         flags = original[5] & ~(M | O) | expected_flags(item)
         if struct.unpack("!H", l4[6:8])[0] != 0:
             problems.append("router lifetime is not 0")
@@ -334,6 +343,8 @@ def check_rewrite(item, output, problems):
         problems.append("a search-list or PvD option remains")
     if protocol == 58 and any(o[0] == 5 for o in after):
         problems.append("an MTU option remains")
+    if protocol == 58 and any(o[0] == 24 for o in after):
+        problems.append("a Route Information option remains")
 
 
 def check(path):

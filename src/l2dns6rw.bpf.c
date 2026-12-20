@@ -7,7 +7,9 @@
  * RA: router lifetime -> 0; M and O -> those the device's bridge advertises
  * locally (the ra_flags map; when learned, those of the last RA this router
  * sent on the bridge, which l2dns6rw_egress records), the other bits of that
- * byte kept; MTU options removed, so the local MTU stays the only one; the
+ * byte kept; MTU options removed, so the local MTU stays the only one; Route
+ * Information options removed, so clients learn no route through the remote
+ * router (which a ::/0 one would give despite router lifetime 0); the
  * first RDNSS option carries the device's DNS list; later RDNSS, DNSSL and
  * PvD options are removed. DHCPv6 Advertise and Reply: the first DNS Servers
  * option carries the list; later ones and Domain List options are removed.
@@ -76,6 +78,7 @@
 #define ND_OPT_MTU 5
 #define ND_OPT_RSA_SIGNATURE 12
 #define ND_OPT_PVD 21
+#define ND_OPT_ROUTE_INFO 24
 #define ND_OPT_RDNSS 25
 #define ND_OPT_DNSSL 31
 #define RDNSS_FIXED_LEN 8
@@ -160,7 +163,7 @@ struct walk_state {
     __u32 flags_after;  /* RA: M and O as they leave */
     __u32 dns_options;
     __u32 dns_addresses;
-    __u32 removed; /* DNSSL, PvD, MTU, Domain List and bad-length DNS options dropped */
+    __u32 removed; /* DNSSL, PvD, MTU, Route Information, Domain List and bad-length DNS options dropped */
     __u32 changed;
     __u32 protected; /* SEND signature or DHCPv6 Authentication present */
     __u32 malformed;
@@ -341,7 +344,8 @@ __noinline int walk_option(struct walk_state *state)
         if (option_len == 0 || option_len > state->len - position)
             goto malformed;
         switch (input[position & BUFFER_MASK]) {
-        case ND_OPT_MTU: /* the remote link's MTU must not replace the local one */
+        case ND_OPT_MTU:        /* the remote link's MTU must not replace the local one */
+        case ND_OPT_ROUTE_INFO: /* nor may its routes, ::/0 included, lead through the remote router */
         case ND_OPT_PVD:
         case ND_OPT_DNSSL:
             state->changed = 1;
