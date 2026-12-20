@@ -73,6 +73,8 @@ has no timers. When a device briefly has no ULA, its last address stays in use.
 - A first fragment of a target is dropped; later fragments pass unchanged.
 - Jumbograms, truncated targets (IPv6 or UDP length beyond the frame), and
   devices without a DNS list are dropped.
+- On a bridge whose RA flags are learned, RAs are dropped until the router
+  has sent one there.
 - A message is rewritten only up to 2048 bytes, and with up to 64 options.
   A longer one, or one whose rewrite would exceed 2048 bytes, is dropped.
 - A valid incoming checksum stays valid; an invalid one stays deliberately
@@ -100,9 +102,10 @@ A device that disappears and reappears (for example when netifd recreates the
 VXLAN port) is attached again as soon as the kernel reports it. A device
 removed from the configuration is detached at the next start.
 
-On a bridge whose RA flags are learned (relay mode, below), a second small
-program at tcx egress of the bridge records the M and O flags of each RA the
-router itself sends there. It never changes or stops a packet and returns
+On a bridge whose RA flags are learned (relay or hybrid mode, below) and
+that holds a configured device, a second small program at tcx egress of the
+bridge records the M and O flags of each RA the router itself sends there.
+It never changes or stops a packet and returns
 `TCX_NEXT`, so later tcx programs and tc filters (SQM, qosify) still run; its
 link is pinned too, as `egress-<bridge>`.
 
@@ -240,8 +243,9 @@ ubus interface does not report its effective RA flags, so UCI is the source.
 | `hybrid` | any | learned, since odhcpd decides at run time |
 | `disabled` or unset | any | M=0, O=0: the router advertises nothing |
 
-Until a learned bridge has sent an RA, M and O pass unchanged. A device
-outside a bridge, or whose bridge has no `dhcp` section, gets M=0, O=0.
+Until a learned bridge has sent an RA, remote RAs are dropped, since their
+M and O may not match the link. A device outside a bridge, or whose bridge
+has no `dhcp` section, gets M=0, O=0.
 
 Configure a DNS list and restart the service:
 

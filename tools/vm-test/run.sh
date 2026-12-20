@@ -16,9 +16,10 @@
 # stopped (the pinned program keeps sanitizing); automatic mode (the bridge's
 # ULA); the port deleted and recreated (re-attached); automatic mode with no
 # ULA (dropped) and then a ULA added (rewritten again); the bridge's RA flags
-# (-r); relay mode, where the RA flags the VM itself sends on the bridge are
-# learned at its tcx egress and given to the remote RA; detached (passed
-# unchanged); a 30 s idle check of the daemon's wakeups; and the verbose log.
+# (-r); relay mode, where remote RAs are dropped until the RA flags the VM
+# itself sends on the bridge are learned at its tcx egress, then given to the
+# remote RA; detached (passed unchanged); a 30 s idle check of the daemon's
+# wakeups; and the verbose log.
 # Every rewritten RA must have lost its MTU option.
 # Raw evidence (captures, logs, results) goes to build/vm-test/.
 #
@@ -111,6 +112,7 @@ check bridge-flags rewrite fd00:abcd::1 80
 echo "== relay mode: the RA flags this router sends on the bridge are learned"
 vm stop
 vm start -v -r br-l2t=learn
+check not-learned ra-dropped fd00:abcd::1
 check learned rewrite fd00:abcd::1 c0 own
 
 echo "== idle"
@@ -130,6 +132,7 @@ grep -q 'dev=vA-br type=DHCPv6-Reply from=fe80::a rewritten dns-options=1' "$out
 grep -q 'DROP: SEND-signed or authenticated message needs a rewrite' "$out/daemon.log" ||
 	fail "no SEND drop line in the log"
 grep -q 'DROP: no DNS address for this device' "$out/daemon.log" || fail "no missing-DNS drop line in the log"
+grep -q 'DROP: RA flags of this bridge not learned yet' "$out/daemon.log" || fail "no not-learned drop line in the log"
 grep -q 'no ULA on it or its bridge' "$out/daemon.log" || fail "no missing-ULA warning in the log"
 grep -E 'rewritten|DROP|ULA|sanitizing|RA flags|learning|stopping|packets' "$out/daemon.log" | head -n 16
 

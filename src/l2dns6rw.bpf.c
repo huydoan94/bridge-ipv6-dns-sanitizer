@@ -5,14 +5,14 @@
  * example a VXLAN port), before the bridge forwards them.
  *
  * RA: router lifetime -> 0; M and O -> those the device's bridge advertises
- * locally (the ra_flags map; in relay mode, those of the last RA this router
+ * locally (the ra_flags map; when learned, those of the last RA this router
  * sent on the bridge, which l2dns6rw_egress records), the other bits of that
  * byte kept; MTU options removed, so the local MTU stays the only one; the
  * first RDNSS option carries the device's DNS list; later RDNSS, DNSSL and
- * PvD options are removed. DHCPv6 Advertise and
- * Reply: the first DNS Servers option carries the list; later ones and Domain
- * List options are removed. The daemon fills the dns map per ingress ifindex,
- * from configured servers or the device's own ULA.
+ * PvD options are removed. DHCPv6 Advertise and Reply: the first DNS Servers
+ * option carries the list; later ones and Domain List options are removed.
+ * The daemon fills the dns map per ingress ifindex, from configured servers
+ * or the device's own ULA.
  *
  * Every rewrite takes one path. The L4 message is copied into a per-CPU input
  * buffer (which also gives its checksum state), rebuilt option by option into
@@ -25,10 +25,11 @@
  *
  * Dropped: more extension headers than the program walks (they could hide a
  * target), a first fragment of a target, a jumbogram, a truncated target, no
- * DNS list for the device, a SEND-signed RA or authenticated DHCPv6 message
- * that needs a rewrite, and anything beyond this program's limits (a message
- * over L2DNS6RW_MAX_MESSAGE bytes or with more than MAX_OPTIONS options).
- * Malformed options pass unchanged. Everything else passes untouched.
+ * DNS list for the device, an RA on a learned bridge before its flags are
+ * learned, a SEND-signed RA or authenticated DHCPv6 message that needs a
+ * rewrite, malformed options and headers, and anything beyond this program's
+ * limits (a message over L2DNS6RW_MAX_MESSAGE bytes or with more than
+ * MAX_OPTIONS options). Everything else passes untouched.
  */
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -45,6 +46,10 @@
 #define MAX_L4 L2DNS6RW_MAX_MESSAGE
 #define IPV6_OFFSET 14 /* after the Ethernet header */
 #define L3_PAYLOAD_OFFSET (IPV6_OFFSET + 40)
+/* What l2dns6rw_egress reads: from the IPv6 next header field past the RA's flags byte. */
+#define EGRESS_START (IPV6_OFFSET + 6)
+#define EGRESS_END (L3_PAYLOAD_OFFSET + RA_FLAGS_OFFSET + 1)
+#define EGRESS_RA (L3_PAYLOAD_OFFSET - EGRESS_START) /* the RA's offset in what it reads */
 
 /* Offsets are masked below MAX_L4; with lengths up to MAX_L4 they stay inside. */
 #define BUFFER_MASK (MAX_L4 - 1)
@@ -611,8 +616,10 @@ int l2dns6rw_ingress(struct __sk_buff *skb)
         if (local && local->bridge != 0) {
             const struct l2dns6rw_learned *learned = bpf_map_lookup_elem(&learned_flags, &local->bridge);
 
-            /* Nothing learned yet: the upstream flags pass as they are. */
-            state.flags_after = learned ? learned->flags & L2DNS6RW_RA_FLAGS_MASK : state.flags_before;
+            /* Nothing learned yet: the RA's flags may not match this link, so it is dropped. */
+            if (!learned)
+                return finish(&state, &ip6, kind, lifetime, L2DNS6RW_VERDICT_DROPPED, L2DNS6RW_REASON_FLAGS_NOT_LEARNED);
+            state.flags_after = learned->flags & L2DNS6RW_RA_FLAGS_MASK;
         } else if (local) {
             state.flags_after = local->flags & L2DNS6RW_RA_FLAGS_MASK;
         }
@@ -694,30 +701,40 @@ int l2dns6rw_ingress(struct __sk_buff *skb)
 }
 
 /*
- * l2dns6rw_egress: at tcx egress of a bridge in RA relay mode, records the M
- * and O flags of each RA this router sends there (odhcpd relaying upstream's
- * flags) in the learned map under the bridge's ifindex. It never changes or
- * stops a packet, and returns TCX_NEXT so later tcx programs and tc filters
- * (SQM, qosify) on the bridge still run.
+ * l2dns6rw_egress: at tcx egress of a bridge whose RA flags are learned,
+ * records the M and O flags of each RA this router sends there (odhcpd
+ * relaying upstream's flags) in the learned map under the bridge's ifindex.
+ * It never changes or stops a packet, and returns TCX_NEXT so later tcx
+ * programs and tc filters (SQM, qosify) on the bridge still run. It sees all
+ * of the bridge's outgoing traffic, so it reads the packet directly and only
+ * calls a helper when the headers are not in the linear area.
  */
 SEC("tcx/egress")
 int l2dns6rw_egress(struct __sk_buff *skb)
 {
-    struct l2dns6rw_learned value;
-    __u8 next_header, head[RA_FLAGS_OFFSET + 1];
+    const __u8 *packet = (const __u8 *)(long)skb->data;
+    const __u8 *end = (const __u8 *)(long)skb->data_end;
+    __u8 copy[EGRESS_END - EGRESS_START];
+    const __u8 *head = copy;
+    struct l2dns6rw_learned value, *learned;
     __u32 key;
 
     if (skb->protocol != bpf_htons(ETH_P_IPV6))
         return TCX_NEXT;
+    if (packet + EGRESS_END <= end)
+        head = packet + EGRESS_START;
+    else if (bpf_skb_load_bytes(skb, EGRESS_START, copy, sizeof(copy)) < 0)
+        return TCX_NEXT;
     /* odhcpd sends RAs without extension headers. */
-    if (bpf_skb_load_bytes(skb, IPV6_OFFSET + 6, &next_header, 1) < 0 || next_header != NEXTHDR_ICMPV6)
+    if (head[0] != NEXTHDR_ICMPV6 || head[EGRESS_RA] != ICMPV6_ROUTER_ADVERT || head[EGRESS_RA + 1] != 0)
         return TCX_NEXT;
-    if (bpf_skb_load_bytes(skb, L3_PAYLOAD_OFFSET, head, sizeof(head)) < 0 || head[0] != ICMPV6_ROUTER_ADVERT ||
-        head[1] != 0)
-        return TCX_NEXT;
+    value.flags = head[EGRESS_RA + RA_FLAGS_OFFSET] & L2DNS6RW_RA_FLAGS_MASK;
     key = skb->ifindex;
-    value.flags = head[RA_FLAGS_OFFSET] & L2DNS6RW_RA_FLAGS_MASK;
-    bpf_map_update_elem(&learned_flags, &key, &value, BPF_ANY);
+    learned = bpf_map_lookup_elem(&learned_flags, &key);
+    if (learned)
+        learned->flags = value.flags;
+    else
+        bpf_map_update_elem(&learned_flags, &key, &value, BPF_ANY);
     return TCX_NEXT;
 }
 

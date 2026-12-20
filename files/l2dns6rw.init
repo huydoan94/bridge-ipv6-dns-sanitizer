@@ -46,17 +46,23 @@ ra_flags_text()
 # example br-lan) advertises, which RAs arriving on that bridge's sanitized
 # ports get. As odhcpd does: ra 'server' advertises ra_flags (unset:
 # other-config); ra 'relay' passes upstream's flags when dhcpv6 relays too,
-# else ra_flags; ra 'hybrid' becomes one of those at run time; anything else
-# advertises nothing (M0O0). Upstream and run-time flags are not in UCI, so
-# they are learned from the RAs this router sends on the bridge.
+# else ra_flags; ra 'hybrid' becomes one of those at run time. Anything else
+# advertises nothing and is not passed, since a bridge without -r gets M0O0;
+# that also keeps sections such as wan from using up the -r limit. Upstream
+# and run-time flags are not in UCI, so they are learned from the RAs this
+# router sends on the bridge.
 append_ra_flags()
 {
 	local section="$1" interface device ra dhcpv6 ra_flags
 
+	config_get ra "$section" ra
+	case "$ra" in
+		server | relay | hybrid) ;;
+		*) return 0 ;;
+	esac
 	config_get interface "$section" interface "$section"
 	device=$(uci_get network "$interface" device)
 	[ -n "$device" ] || return 0
-	config_get ra "$section" ra
 	config_get dhcpv6 "$section" dhcpv6
 	config_get ra_flags "$section" ra_flags other-config
 	case "$ra" in
@@ -69,7 +75,6 @@ append_ra_flags()
 			fi
 			;;
 		hybrid) RA_FLAGS=learn ;;
-		*) RA_FLAGS=M0O0 ;;
 	esac
 	procd_append_param command -r "$device=$RA_FLAGS"
 }

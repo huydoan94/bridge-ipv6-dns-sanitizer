@@ -21,6 +21,15 @@
 #define EGRESS_PREFIX "egress-" /* pinned egress link of a bridge */
 #define PIN_NAME_SIZE (sizeof(EGRESS_PREFIX) + IF_NAMESIZE)
 
+/* The pinned links, by pin name prefix, and what releasing one does. */
+static const struct {
+    const char *prefix;
+    const char *released; /* followed by the device name in the log */
+} link_kinds[] = {
+    {LINK_PREFIX, "detached from"},
+    {EGRESS_PREFIX, "stopped learning RA flags on"},
+};
+
 /* The daemon's handles on the links it attached, by pin name. */
 static struct {
     char name[PIN_NAME_SIZE];
@@ -212,6 +221,20 @@ static bool listed(const char *name, const char *const *devices, unsigned int co
     return false;
 }
 
+/* The link_kinds index of the link pinned as name, else -1; *device is the name after the prefix. */
+static int link_kind(const char *name, const char **device)
+{
+    for (int i = 0; i < (int)(sizeof(link_kinds) / sizeof(link_kinds[0])); i++) {
+        const size_t length = strlen(link_kinds[i].prefix);
+
+        if (strncmp(name, link_kinds[i].prefix, length) == 0) {
+            *device = name + length;
+            return i;
+        }
+    }
+    return -1;
+}
+
 /* Unpins and closes the link pinned at path, which detaches it once unused. */
 static void release_link(const char *path)
 {
@@ -240,21 +263,12 @@ void program_release_others(
     if (directory == NULL)
         return;
     while ((entry = readdir(directory)) != NULL) {
-        const char *name = entry->d_name;
+        const char *device;
+        const int kind = link_kind(entry->d_name, &device);
 
-        if (strncmp(name, LINK_PREFIX, strlen(LINK_PREFIX)) == 0) {
-            name += strlen(LINK_PREFIX);
-            if (listed(name, devices, device_count))
-                continue;
-            log_info("detached from %s, which is no longer configured", name);
-        } else if (strncmp(name, EGRESS_PREFIX, strlen(EGRESS_PREFIX)) == 0) {
-            name += strlen(EGRESS_PREFIX);
-            if (listed(name, bridges, bridge_count))
-                continue;
-            log_info("stopped learning RA flags on %s, which no longer relays RAs", name);
-        } else {
+        if (kind < 0 || (kind == 0 ? listed(device, devices, device_count) : listed(device, bridges, bridge_count)))
             continue;
-        }
+        log_info("%s %s, which is no longer configured", link_kinds[kind].released, device);
         snprintf(path, sizeof(path), "%s/%s", program->pin_path, entry->d_name);
         release_link(path);
     }
@@ -379,18 +393,19 @@ int program_detach_all(const char *pin_path)
     if (directory == NULL)
         return errno == ENOENT ? 0 : -1;
     while ((entry = readdir(directory)) != NULL) {
+        const char *device;
+        int kind;
+
         if (entry->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), "%s/%s", pin_path, entry->d_name);
-        if (strncmp(entry->d_name, LINK_PREFIX, strlen(LINK_PREFIX)) == 0) {
-            release_link(path);
-            log_info("detached from %s", entry->d_name + strlen(LINK_PREFIX));
-        } else if (strncmp(entry->d_name, EGRESS_PREFIX, strlen(EGRESS_PREFIX)) == 0) {
-            release_link(path);
-            log_info("stopped learning RA flags on %s", entry->d_name + strlen(EGRESS_PREFIX));
-        } else {
+        kind = link_kind(entry->d_name, &device);
+        if (kind < 0) {
             unlink(path);
+            continue;
         }
+        release_link(path);
+        log_info("%s %s", link_kinds[kind].released, device);
     }
     closedir(directory);
     return rmdir(pin_path) < 0 && errno != ENOENT ? -1 : 0;

@@ -15,7 +15,7 @@
 /* -r: the M and O flags a bridge advertises locally, which RAs on its ports get. */
 struct options_ra {
     char bridge[IF_NAMESIZE];
-    bool learn;          /* relay mode: learned from the RAs this router sends on it */
+    bool learn;          /* relay or hybrid mode: learned from the RAs this router sends on it */
     unsigned char flags; /* L2DNS6RW_RA_FLAG_*, unless learn */
 };
 

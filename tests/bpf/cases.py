@@ -23,7 +23,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "vm-test"))
-from frames import checksum, dhcp_options, nd_option, nd_options  # noqa: E402
+from frames import M, O, checksum, dhcp_options, mtu, nd_option, nd_options  # noqa: E402
 
 TCX_PASS = 0
 TCX_DROP = 2
@@ -121,11 +121,7 @@ DNSSL = nd_option(31, b"\0\0" + struct.pack("!I", 600) + DOMAIN)
 PVD = nd_option(21, b"\0" * 14)
 SEND = nd_option(12, b"\0" * 6)
 PREFIX = nd_option(3, bytes([64, 0xC0]) + struct.pack("!III", 86400, 14400, 0) + bytes(16))
-M, O = 0x80, 0x40
-
-
-def mtu(value):
-    return nd_option(5, b"\0\0" + struct.pack("!I", value))
+IPV4_FRAME = ALL_NODES_MAC + SRC_MAC + b"\x08\x00" + b"\x45" + b"\0" * 39
 
 
 def option(code, body):
@@ -219,10 +215,11 @@ def cases():
         # Relay mode: M and O as this router last sent them on the bridge
         case("ra-learned", ra_frame([rdnss(ONE)], lifetime=0, flags=O), "rewrite", ra="learn", learned=M | O),
         case("ra-learned-same", ra_frame([rdnss(ONE)], lifetime=0, flags=M | O), "pass", ra="learn", learned=M | O),
-        case("ra-learned-nothing-yet", ra_frame([rdnss(ONE)], lifetime=0, flags=M), "pass", ra="learn"),
+        case("ra-learned-nothing-yet", ra_frame([rdnss(ONE)], lifetime=0, flags=M), ("drop", "FLAGS_NOT_LEARNED"),
+             ra="learn"),
         # Not targets
         case("icmpv6-neighbor-solicitation", ipv6_frame(ROUTER, ALL_NODES, 58, b"\x87\0\0\0" + b"\0" * 20), "pass"),
-        case("ipv4", ALL_NODES_MAC + SRC_MAC + b"\x08\x00" + b"\x45" + b"\0" * 39, "pass"),
+        case("ipv4", IPV4_FRAME, "pass"),
         case("udp-other-port", ipv6_frame(ROUTER, CLIENT, 17, dhcp([DNS], sport=53, dport=546)), "pass"),
         case("dhcpv6-request", dhcp_frame([CLIENTID, DNS], message=3, sport=546, dport=547), "pass"),
         # DHCPv6
@@ -253,7 +250,7 @@ def cases():
                learned=M),
         egress("egress-ra-extension-header", ra_frame([SLLA], flags=M | O, extensions=[("hop", {})]), None),
         egress("egress-dhcpv6", dhcp_frame([CLIENTID, DNS]), None),
-        egress("egress-ipv4", ALL_NODES_MAC + SRC_MAC + b"\x08\x00" + b"\x45" + b"\0" * 39, None),
+        egress("egress-ipv4", IPV4_FRAME, None),
         # BPF_PROG_TEST_RUN refuses IPv6 frames shorter than the IPv6 header; this RA stops after 2 bytes.
         egress("egress-short", ipv6_frame(ROUTER, ALL_NODES, 58, b"\x86\x00"), None),
     ]
@@ -267,10 +264,10 @@ def write(path):
             output.write(f"{item['program']} {item['name']} {dns} {item['ra'] or '-'} {learned} {item['frame'].hex()}\n")
 
 
-def expected_flags(item, original_flags):
+def expected_flags(item):
     """The M and O flags an RA must leave with, under the case's bridge flags."""
     if item["ra"] == "learn":
-        return item["learned"] if item["learned"] is not None else original_flags & (M | O)
+        return item["learned"]
     flags = item["ra"] or "M0O0"
     return (M if flags[1] == "1" else 0) | (O if flags[3] == "1" else 0)
 
@@ -304,7 +301,7 @@ def check_rewrite(item, output, problems):
     if protocol == 58:
         before, after = nd_options(original[16:]), nd_options(l4[16:])
         removed = {25, 31, 21, 5}
-        flags = original[5] & ~(M | O) | expected_flags(item, original[5])
+        flags = original[5] & ~(M | O) | expected_flags(item)
         if struct.unpack("!H", l4[6:8])[0] != 0:
             problems.append("router lifetime is not 0")
         if l4[5] != flags:

@@ -17,6 +17,12 @@ void options_usage(const char *program)
     );
 }
 
+/* A device name the kernel can hold: length bytes of name, not empty, without '/'. */
+static bool valid_device_name(const char *name, size_t length)
+{
+    return length > 0 && length < IF_NAMESIZE && memchr(name, '/', length) == NULL;
+}
+
 bool options_parse_ra(const char *argument, struct options_ra *ra, char *error, size_t error_size)
 {
     const char *equals = strchr(argument, '=');
@@ -24,7 +30,7 @@ bool options_parse_ra(const char *argument, struct options_ra *ra, char *error, 
     const char *value = equals == NULL ? "" : equals + 1;
 
     memset(ra, 0, sizeof(*ra));
-    if (length == 0 || length >= IF_NAMESIZE || memchr(argument, '/', length) != NULL) {
+    if (!valid_device_name(argument, length)) {
         snprintf(error, error_size, "invalid -r '%s'; expected BRIDGE=MxOy or BRIDGE=learn", argument);
         return false;
     }
@@ -94,7 +100,7 @@ enum options_result options_parse(
                 snprintf(error, error_size, "too many devices; maximum is %d", OPTIONS_MAX_DEVICES);
                 return OPTIONS_INVALID;
             }
-            if (optarg[0] == '\0' || strlen(optarg) >= IF_NAMESIZE || strchr(optarg, '/') != NULL) {
+            if (!valid_device_name(optarg, strlen(optarg))) {
                 snprintf(error, error_size, "invalid device name '%s'", optarg);
                 return OPTIONS_INVALID;
             }

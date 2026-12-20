@@ -6,9 +6,11 @@ the bridge, using only the standard library.
                                       own.bin (an RA the VM itself sends on
                                       the bridge, M=1 O=1)
   frames.py check MODE DNS FLAGS PCAP checks a capture; MODE is rewrite,
-                                      dropped or unchanged, DNS the expected
-                                      servers, comma-separated, FLAGS the
-                                      remote RA's expected flags byte in hex
+                                      ra-dropped (RAs dropped, DHCPv6
+                                      rewritten), dropped or unchanged, DNS
+                                      the expected servers, comma-separated,
+                                      FLAGS the remote RA's expected flags
+                                      byte in hex
 
 Each .bin file holds frames as a 2-byte big-endian length and the bytes, as
 send-frames.c reads them. check prints one line per verdict and exits 1 when
@@ -55,10 +57,17 @@ def nd_option(kind, body):
     return struct.pack("!BB", kind, (len(padded) + 2) // 8) + padded
 
 
+M, O = 0x80, 0x40  # the RA's Managed and Other configuration flags
+
+
+def mtu(value):
+    return nd_option(5, b"\0\0" + struct.pack("!I", value))
+
+
 def router_advertisement(extra_options=b"", source=ROUTER, flags=0):
     options = (
         nd_option(1, SRC_MAC)
-        + nd_option(5, b"\0\0" + struct.pack("!I", 1500))
+        + mtu(1500)
         + nd_option(25, b"\0\0" + struct.pack("!I", 600) + REMOTE_DNS)
         + nd_option(31, b"\0\0" + struct.pack("!I", 600) + DOMAIN)
         + extra_options
@@ -70,7 +79,7 @@ def router_advertisement(extra_options=b"", source=ROUTER, flags=0):
 
 def own_advertisement():
     # What odhcpd relays from upstream: M=1 O=1.
-    return router_advertisement(source=OWN_ROUTER, flags=0xC0)
+    return router_advertisement(source=OWN_ROUTER, flags=M | O)
 
 
 def send_advertisement():
@@ -138,7 +147,9 @@ def dhcp_options(data):
 
 
 def check(mode, dns, flags, path):
-    expected_dns = b"".join(ipaddress.IPv6Address(server).packed for server in dns.split(",")) if mode == "rewrite" else None
+    expected_dns = None
+    if mode in ("rewrite", "ra-dropped"):
+        expected_dns = b"".join(ipaddress.IPv6Address(server).packed for server in dns.split(","))
     results = []
 
     def expect(condition, text):
@@ -168,8 +179,11 @@ def check(mode, dns, flags, path):
         expect(not seen["dhcp"], f"no DHCPv6 Reply passed (got {len(seen['dhcp'])})")
         return all(results)
 
-    expect(len(seen["ra"]) == 1, f"one RA received, the SEND-signed one dropped (got {len(seen['ra'])})")
-    if seen["ra"]:
+    if mode == "ra-dropped":
+        expect(not seen["ra"], f"no RA passed (got {len(seen['ra'])})")
+    else:
+        expect(len(seen["ra"]) == 1, f"one RA received, the SEND-signed one dropped (got {len(seen['ra'])})")
+    if seen["ra"] and mode == "rewrite":
         src, dst, icmp, _ = seen["ra"][0]
         options = nd_options(icmp[16:])
         kinds = [kind for kind, _ in options]

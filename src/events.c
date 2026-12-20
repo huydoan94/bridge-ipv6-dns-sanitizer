@@ -33,6 +33,8 @@ const char *events_reason(unsigned int reason)
         return "more than 8 IPv6 extension headers";
     case L2DNS6RW_REASON_ROUTED:
         return "routing header with segments left";
+    case L2DNS6RW_REASON_FLAGS_NOT_LEARNED:
+        return "RA flags of this bridge not learned yet";
     default:
         return "unknown";
     }
@@ -42,7 +44,7 @@ const char *events_ra_flags(unsigned int flags)
 {
     static const char *const texts[] = {"M0O0", "M0O1", "M1O0", "M1O1"};
 
-    return texts[(flags & L2DNS6RW_RA_FLAGS_MASK) >> 6];
+    return texts[(flags & L2DNS6RW_RA_FLAG_MANAGED ? 2 : 0) | (flags & L2DNS6RW_RA_FLAG_OTHER ? 1 : 0)];
 }
 
 static const char *kind_name(unsigned int kind)

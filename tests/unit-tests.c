@@ -132,8 +132,7 @@ static void test_ra_options(void)
     EXPECT(strcmp(ra.bridge, "br-lan") == 0 && !ra.learn && ra.flags == L2DNS6RW_RA_FLAG_OTHER);
     EXPECT(options_parse_ra("br-lan=M1O0", &ra, error, sizeof(error)) && ra.flags == L2DNS6RW_RA_FLAG_MANAGED);
     EXPECT(options_parse_ra("br-lan=M0O0", &ra, error, sizeof(error)) && ra.flags == 0);
-    EXPECT(options_parse_ra("br-lan=M1O1", &ra, error, sizeof(error)) &&
-           ra.flags == (L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER));
+    EXPECT(options_parse_ra("br-lan=M1O1", &ra, error, sizeof(error)) && ra.flags == (L2DNS6RW_RA_FLAG_MANAGED | L2DNS6RW_RA_FLAG_OTHER));
     EXPECT(options_parse_ra("br-lan=learn", &ra, error, sizeof(error)) && ra.learn && ra.flags == 0);
 
     EXPECT(!options_parse_ra("br-lan", &ra, error, sizeof(error)));
@@ -171,8 +170,7 @@ static void test_ra_options(void)
             argv[argc++] = arguments[i];
         }
         argv[argc] = NULL;
-        EXPECT(options_parse(&options, argc, argv, error, sizeof(error)) ==
-               (count <= OPTIONS_MAX_DEVICES ? OPTIONS_RUN : OPTIONS_INVALID));
+        EXPECT(options_parse(&options, argc, argv, error, sizeof(error)) == (count <= OPTIONS_MAX_DEVICES ? OPTIONS_RUN : OPTIONS_INVALID));
     }
     EXPECT(strstr(error, "too many bridges") != NULL);
 
@@ -286,9 +284,9 @@ static void test_event_lines(void)
     EXPECT(strcmp(line, "dev=l2vl0 type=DHCPv6-Reply from=fe80::a DROP: routing header with segments left") == 0);
 
     /* Every reason the program reports has its own text. */
-    for (unsigned int reason = L2DNS6RW_REASON_NONE; reason <= L2DNS6RW_REASON_ROUTED; reason++)
+    for (unsigned int reason = L2DNS6RW_REASON_NONE; reason <= L2DNS6RW_REASON_FLAGS_NOT_LEARNED; reason++)
         EXPECT(strcmp(events_reason(reason), "unknown") != 0);
-    EXPECT(strcmp(events_reason(L2DNS6RW_REASON_ROUTED + 1), "unknown") == 0);
+    EXPECT(strcmp(events_reason(L2DNS6RW_REASON_FLAGS_NOT_LEARNED + 1), "unknown") == 0);
 
     /* A long device name cannot overflow the line. */
     events_format(&value, "a-very-long-dev", line, 16);

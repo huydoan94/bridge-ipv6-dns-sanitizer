@@ -33,7 +33,8 @@ struct l2dns6rw_ra_flags {
 
 /*
  * Value of the learned map, keyed by a bridge's ifindex: the M and O flags of
- * the last RA this router sent on it (relay mode, where they come upstream).
+ * the last RA this router sent on it (relay or hybrid mode, where odhcpd
+ * decides them).
  */
 struct l2dns6rw_learned {
     __u8 flags;
@@ -79,6 +80,7 @@ enum l2dns6rw_reason {
     L2DNS6RW_REASON_MALFORMED_HEADER,
     L2DNS6RW_REASON_TOO_MANY_HEADERS,
     L2DNS6RW_REASON_ROUTED,
+    L2DNS6RW_REASON_FLAGS_NOT_LEARNED,
 };
 
 /* One ring-buffer report: drops always, rewrites when verbose. */

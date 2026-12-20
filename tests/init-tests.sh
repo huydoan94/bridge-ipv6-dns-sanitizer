@@ -225,9 +225,9 @@ lan_section hybrid server
 expect_ra " -r br-lan=learn" "ra hybrid did not learn its run-time flags"
 lan_section disabled server
 TEST_DHCP_lan_ra_flags='managed-config other-config'
-expect_ra " -r br-lan=M0O0" "ra disabled was not M0O0"
+expect_ra "" "ra disabled was passed; a bridge without -r gets M0O0"
 lan_section - -
-expect_ra " -r br-lan=M0O0" "ra unset (odhcpd: disabled) was not M0O0"
+expect_ra "" "ra unset (odhcpd: disabled) was passed; a bridge without -r gets M0O0"
 
 # As in odhcpd, an unknown ra_flags word ends the list.
 lan_section server -
